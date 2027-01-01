@@ -485,7 +485,8 @@ export function useDemoAutoExecution(args: {
         // negative-expectancy trades; DEMO-only account gating remains mandatory.
 
         if (!enabledRef.current) throw new Error('Execução pausada antes do envio da compra.');
-        if (!isDemoAccountType(accountRef.current?.account_type) || accountRef.current.account_id !== account.account_id) {
+        const activeAccount = accountRef.current;
+        if (!activeAccount || !isDemoAccountType(activeAccount.account_type) || activeAccount.account_id !== account.account_id) {
           throw new Error('A conta DEMO mudou ou deixou de estar ativa.');
         }
 
