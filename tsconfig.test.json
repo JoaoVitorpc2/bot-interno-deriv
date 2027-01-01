@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "rootDir": ".",
+    "outDir": ".test-build"
+  },
+  "include": [
+    "packages/core/src/utils/trading-payloads.ts",
+    "lib/ai/scanner-stream-window.ts",
+    "tests/**/*.test.ts"
+  ]
+}
