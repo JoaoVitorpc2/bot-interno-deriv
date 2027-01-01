@@ -53,6 +53,7 @@ export function LiveDigits({
       authState={authState}
       accounts={accounts}
       activeAccount={activeAccount}
+      ws={ws}
       onLogin={login}
       onSignUp={signUp}
       onLogout={logout}
@@ -67,6 +68,7 @@ export function LiveDigits({
       activeSymbol={trading.activeSymbol}
       selectSymbol={trading.selectSymbol}
       currentTick={trading.currentTick}
+      prices={trading.prices}
       lastDigit={trading.lastDigit}
       digitStats={trading.digitStats}
       pipSize={trading.pipSize}
@@ -88,6 +90,9 @@ export function LiveDigits({
       buyResult={trading.buyResult}
       buyError={trading.buyError}
       clearBuyResult={trading.clearBuyResult}
+      closedPositions={trading.closedPositions}
+      openPositions={trading.openPositions}
+      refreshClosedPositions={trading.refreshClosedPositions}
       appConfig={appConfig}
       editMode={editMode}
       onSelect={onSelect}

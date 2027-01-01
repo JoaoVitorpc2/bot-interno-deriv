@@ -28,6 +28,7 @@ interface UseDigitsTradingReturn {
   activeSymbol: ActiveSymbol | null;
   selectSymbol: (symbol: string) => void;
   currentTick: Tick | null;
+  prices: number[];
   lastDigit: number | null;
   digitStats: DigitStats;
   tradeType: TradeType;
@@ -53,6 +54,7 @@ interface UseDigitsTradingReturn {
   clearBuyResult: () => void;
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
+  refreshClosedPositions: () => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
@@ -78,6 +80,7 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
     defaultStake,
     openPositions,
     closedPositions,
+    refreshClosedPositions,
     sellContract,
     sellingId,
     sellError,
@@ -87,9 +90,9 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
   // Digits-specific trade state
   const [tradeType, setTradeTypeRaw] = useState<TradeType>('matches-differs');
   const [contractMode, setContractMode] = useState<ContractMode>('DIGITMATCH');
-  const [selectedDigit, setSelectedDigit] = useState<number>(5);
+  const [selectedDigit, setSelectedDigit] = useState<number>(1);
   const [stake, setStake] = useState<string>('10');
-  const [duration, setDuration] = useState<number>(5);
+  const [duration, setDuration] = useState<number>(1);
 
   // Reset contract mode to the first option of the selected trade type
   const setTradeType = useCallback((type: TradeType) => {
@@ -168,6 +171,7 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
     activeSymbol,
     selectSymbol,
     currentTick,
+    prices,
     lastDigit,
     digitStats,
     tradeType,
@@ -193,6 +197,7 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
     clearBuyResult,
     openPositions,
     closedPositions,
+    refreshClosedPositions,
     sellContract,
     sellingId,
     sellError,

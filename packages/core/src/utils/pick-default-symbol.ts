@@ -1,7 +1,5 @@
 import type { ActiveSymbol } from '../types';
 
-const DEFAULT_SYMBOL = '1HZ100V';
-
 const isOpen = (s: ActiveSymbol) => s.exchange_is_open === 1;
 
 const fromFavorites = (symbols: ActiveSymbol[]): ActiveSymbol | undefined => {
@@ -22,16 +20,17 @@ const fromFavorites = (symbols: ActiveSymbol[]): ActiveSymbol | undefined => {
 };
 
 /**
- * Picks the best default symbol from a list of active symbols using the same
- * priority waterfall as deriv-com/deriv-app:
+ * Chooses one instrument for the chart only. This choice never filters the
+ * independent multi-market scanner or the coordinator's analysis universe.
  *
- * 1. `preferredSymbol` arg (e.g. from URL ?symbol= param) — if open
- * 2. First open symbol from the user's SmartChart cq-favorites
- * 3. 1HZ100V (Volatility 100 1s Index) — if open
- * 4. First open symbol in the random_index submarket
- * 5. First open symbol in the major_pairs submarket
- * 6. Any major_pairs symbol (regardless of exchange_is_open)
- * 7. First symbol in the list (absolute fallback)
+ * Priority:
+ * 1. Explicit chart symbol from the URL, if currently open.
+ * 2. First open symbol in the user's SmartChart favorites.
+ * 3. First open random-index symbol.
+ * 4. First open major-pairs symbol.
+ * 5. First other open symbol (no hard-coded 1HZ100V preference).
+ * 6. Any major-pairs symbol as a fallback.
+ * 7. First available symbol.
  */
 export function pickDefaultSymbol(
   symbols: ActiveSymbol[],
@@ -49,22 +48,22 @@ export function pickDefaultSymbol(
   const fav = fromFavorites(symbols);
   if (fav) return fav;
 
-  // 3. 1HZ100V if open
-  const volatility100_1s = symbols.find((s) => s.underlying_symbol === DEFAULT_SYMBOL && isOpen(s));
-  if (volatility100_1s) return volatility100_1s;
-
-  // 4. First open random_index symbol
-  const randomIndex = symbols.find((s) => s.submarket === 'random_index' && isOpen(s));
+  // 3. First open random_index symbol
+  const randomIndex = symbols.find((s) => s.submarket === 'random_index' && isOpen(s) && s.underlying_symbol !== '1HZ100V');
   if (randomIndex) return randomIndex;
 
-  // 5. First open major_pairs symbol
+  // 4. First open major_pairs symbol
   const majorPairsOpen = symbols.find((s) => s.submarket === 'major_pairs' && isOpen(s));
   if (majorPairsOpen) return majorPairsOpen;
+
+  // 5. Any other open symbol; do not privilege a hard-coded synthetic index.
+  const firstOtherOpen = symbols.find((s) => isOpen(s) && s.underlying_symbol !== '1HZ100V');
+  if (firstOtherOpen) return firstOtherOpen;
 
   // 6. Any major_pairs symbol (market may be closed)
   const majorPairsAny = symbols.find((s) => s.submarket === 'major_pairs');
   if (majorPairsAny) return majorPairsAny;
 
   // 7. Absolute fallback
-  return symbols[0];
+  return symbols.find(isOpen) ?? symbols[0];
 }

@@ -20,6 +20,7 @@ import { ConfigurableDigitsControls, ConfigurableBuyButton } from './configurabl
 import { TradeTypeChips } from '@/components/custom/trade-type-chips';
 import { SymbolSelector } from '@/components/custom/symbol-selector';
 import { ThemeToggle } from '@/components/custom/theme-toggle';
+import { PrequentialAgentsPanel } from '@/components/ai/prequential-agents-panel';
 import type {
   AuthState,
   DerivAccount,
@@ -28,8 +29,9 @@ import type {
   ProposalInfo,
   DurationLimits,
   BuyResult,
+  DerivWS,
 } from '@deriv/core';
-import type { ContractMode, TradeType, DigitStats } from '../lib/types';
+import type { ContractMode, TradeType, DigitStats, ClosedPosition, OpenPosition } from '../lib/types';
 import { ALL_CONTROL_KEYS } from '../lib/app-config';
 import type { ControlKey, DigitsAppConfig } from '../lib/app-config';
 
@@ -66,6 +68,7 @@ export interface DigitsViewProps {
   authState: AuthState;
   accounts: DerivAccount[];
   activeAccount: DerivAccount | null;
+  ws: DerivWS | null;
   onLogin: () => Promise<void>;
   onSignUp: () => Promise<void>;
   onLogout: () => void;
@@ -81,6 +84,7 @@ export interface DigitsViewProps {
   activeSymbol: ActiveSymbol | null;
   selectSymbol: (symbol: string) => void;
   currentTick: Tick | null;
+  prices: number[];
   lastDigit: number | null;
   digitStats: DigitStats;
   pipSize: number;
@@ -104,6 +108,9 @@ export interface DigitsViewProps {
   buyResult: BuyResult | null;
   buyError: string | null;
   clearBuyResult: () => void;
+  closedPositions: ClosedPosition[];
+  openPositions: OpenPosition[];
+  refreshClosedPositions: () => Promise<void>;
   // Branding (used by preview route; no-op in the real app)
   logoSrc?: string;
   appName?: string;
@@ -131,6 +138,7 @@ export function DigitsView({
   authState,
   accounts,
   activeAccount,
+  ws,
   onLogin,
   onSignUp,
   onLogout,
@@ -142,6 +150,7 @@ export function DigitsView({
   activeSymbol,
   selectSymbol,
   currentTick,
+  prices,
   lastDigit,
   digitStats,
   pipSize,
@@ -163,6 +172,9 @@ export function DigitsView({
   buyResult,
   buyError,
   clearBuyResult,
+  closedPositions,
+  openPositions,
+  refreshClosedPositions,
   logoSrc,
   appName,
   showAppName,
@@ -564,6 +576,21 @@ export function DigitsView({
             </div>
           )}
         </div>
+      )}
+
+      {!editMode && (
+        <PrequentialAgentsPanel
+          activeSymbol={activeSymbol}
+          prices={prices}
+          pipSize={pipSize}
+          currentTick={currentTick}
+          ws={ws}
+          isConnected={isConnected}
+          activeAccount={activeAccount}
+          closedPositions={closedPositions}
+          openPositions={openPositions}
+          refreshClosedPositions={refreshClosedPositions}
+        />
       )}
 
       {pinBuy ? (

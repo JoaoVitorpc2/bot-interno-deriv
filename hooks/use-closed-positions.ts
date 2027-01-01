@@ -1,6 +1,7 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { sendProfitTableRequest } from '@/lib/ai/profit-table-budget';
 import type { DerivWS } from '@deriv/core';
 
 export interface ClosedPosition {
@@ -32,22 +33,31 @@ export function useClosedPositions(
 ) {
   const [positions, setPositions] = useState<ClosedPosition[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const lastFetchAtRef = useRef(0);
+  const inFlightRef = useRef(false);
 
   const fetch = useCallback(async () => {
-    if (!ws || !isConnected || !isAuthenticated) return;
+    if (!ws || !isConnected || !isAuthenticated || inFlightRef.current) return;
+    // The journal also reads profit_table. Avoid duplicate polling from this hook
+    // when the user changes tabs or when a position refresh is triggered.
+    if (Date.now() - lastFetchAtRef.current < 60_000) return;
 
+    inFlightRef.current = true;
+    lastFetchAtRef.current = Date.now();
     setIsLoading(true);
     try {
-      const response = await ws.send<ProfitTableResponse>({
+      const response = await sendProfitTableRequest(() => ws.send<ProfitTableResponse>({
         profit_table: 1,
         description: 1,
         sort: 'DESC',
         limit: 50,
-      });
+      }));
       setPositions(response.profit_table?.transactions ?? []);
     } catch {
-      // silent — table simply stays empty on error
+      // Keep the most recently fetched positions; a rate-limit response is not
+      // treated as an empty history and the shared budget applies backoff.
     } finally {
+      inFlightRef.current = false;
       setIsLoading(false);
     }
   }, [ws, isConnected, isAuthenticated]);

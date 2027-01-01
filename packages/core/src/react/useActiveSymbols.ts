@@ -5,18 +5,28 @@ import type { DerivWS } from '../ws';
 import type { ActiveSymbol, ContractsForResponse, ContractInfo, DurationLimits } from '../types';
 import { pickDefaultSymbol } from '../utils/pick-default-symbol';
 
-const SYMBOL_PARAM = 'symbol';
+const CHART_SYMBOL_PARAM = 'chartSymbol';
+const LEGACY_SYMBOL_PARAM = 'symbol';
 
 function readSymbolFromUrl(): string | undefined {
   if (typeof window === 'undefined') return undefined;
-  return new URLSearchParams(window.location.search).get(SYMBOL_PARAM) ?? undefined;
+  const params = new URLSearchParams(window.location.search);
+  const chartSymbol = params.get(CHART_SYMBOL_PARAM);
+  if (chartSymbol) return chartSymbol;
+
+  // Older builds wrote the chart's default 1HZ100V into `?symbol=`. Migrate
+  // that legacy auto-default instead of treating it as an AI/scanner selection.
+  const legacySymbol = params.get(LEGACY_SYMBOL_PARAM) ?? undefined;
+  return legacySymbol === '1HZ100V' ? undefined : legacySymbol;
 }
 
 function writeSymbolToUrl(symbol: string): void {
   if (typeof window === 'undefined') return;
   const params = new URLSearchParams(window.location.search);
-  params.set(SYMBOL_PARAM, symbol);
-  const next = `${window.location.pathname}?${params.toString()}${window.location.hash}`;
+  params.delete(LEGACY_SYMBOL_PARAM);
+  params.set(CHART_SYMBOL_PARAM, symbol);
+  const query = params.toString();
+  const next = `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`;
   window.history.replaceState(null, '', next);
 }
 
