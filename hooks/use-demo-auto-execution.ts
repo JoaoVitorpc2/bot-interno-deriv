@@ -544,7 +544,7 @@ export function useDemoAutoExecution(args: {
         } else {
           setStatus('ERROR');
           if (isDerivApiError(error) && error.code === 'MarketIsClosed') {
-            const synthetic = decision.marketCategory === 'synthetic_index';
+            const synthetic = decision.continuousSynthetic === true;
             setMessage(synthetic
               ? `A Deriv rejeitou a proposta de ${candidateSymbol} com MarketIsClosed. Índices sintéticos são normalmente 24/7; o executor não enviou compra e continuará exigindo tick ao vivo e proposta válida. Confira se o símbolo retornado pela Deriv está ativo para este contrato.`
               : `A Deriv informou que ${candidateSymbol} está fechado neste momento. Nenhuma compra foi enviada; o coordenador deverá selecionar outro mercado elegível.`);
