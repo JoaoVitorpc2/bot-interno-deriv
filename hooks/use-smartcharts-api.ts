@@ -260,41 +260,17 @@ export function useSmartChartsApi(ws: DerivWS | null): UseSmartChartsApiReturn {
         }
       };
 
-      const subscribeOnceRetried = async (allowClear: boolean) => {
-        try {
-          return await socket.subscribe(request, handler);
-        } catch (err) {
-          if (!allowClear) throw err;
-          if (!isDerivApiError(err) || err.code !== 'AlreadySubscribed') throw err;
-          const family = streamFamily(granularity);
-          const cleared = await socket.send({ forget_all: family }).then(
-            () => true,
-            () => false
-          );
-          // The clear is connection-wide: it also cancelled streams owned by
-          // other consumers, and they get no error frame to notice it by. Tell
-          // them, now that it has landed so their replacement is not cancelled
-          // by our own request. Only a clear the server actually performed can
-          // have done collateral damage.
-          if (cleared) {
-            // This hook instance can own several streams in the family (one per
-            // chart symbol/granularity), and the announcement skips our own
-            // listener, so nothing else would revive them. Re-take them here —
-            // all but this stream, which the retry below takes care of.
-            recoverStreamsRef.current({ socket, family }, stream);
-            notifyStreamFamilyForgotten({ socket, family }, forgetChannelOwner.current);
-          }
-          if (stream.closed) return null;
-          return await socket.subscribe(request, handler);
-        }
+      const subscribeOnceRetried = async () => {
+        // Identical tick subscriptions are multiplexed by DerivWS. A duplicate
+        // must not clear the whole connection-wide ticks/candles family.
+        return socket.subscribe(request, handler);
       };
 
-      let allowClear = allowFamilyForget;
       stream.opening = true;
       try {
         for (;;) {
           stream.clearedWhileOpening = false;
-          const sub = await subscribeOnceRetried(allowClear);
+          const sub = await subscribeOnceRetried();
           if (!sub) return;
 
           if (stream.closed) {
@@ -310,7 +286,6 @@ export function useSmartChartsApi(ws: DerivWS | null): UseSmartChartsApiReturn {
           // just opened is already dead. Release the handler slot and take it
           // again — never with a clear of our own, so waking cannot cascade.
           void sub.unsubscribe();
-          allowClear = false;
         }
       } catch (err) {
         // Never surfaced to the trader: a dead quote stream is a developer

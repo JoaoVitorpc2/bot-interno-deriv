@@ -1,15 +1,13 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { isDerivApiError, notifyStreamFamilyForgotten, onStreamFamilyForgotten } from '../ws';
-import type { DerivWS, StreamFamilyForgottenEvent } from '../ws';
+import { isDerivApiError } from '../ws';
+import type { DerivWS } from '../ws';
 import type { ActiveSymbol, Tick, TicksHistoryResponse } from '../types';
 
 const DEFAULT_TICK_COUNT = 1000;
 
 /** The stream family a `{ forget_all: … }` must name to cancel our tick stream. */
-const TICK_FAMILY = 'ticks';
-
 /**
  * How long to wait for our own `forget` to be acknowledged before subscribing
  * anyway.
@@ -63,9 +61,6 @@ export function useTicks(
   // The in-flight `forget` from the previous effect run. The next run awaits it
   // so a re-subscription for the same symbol cannot race its own cancellation.
   const pendingForgetRef = useRef<PendingForget | null>(null);
-  // Stable identity for this hook instance on the family-forget channel, so our
-  // own `forget_all` never wakes us.
-  const forgetChannelOwner = useRef<object>({});
 
   const [currentTick, setCurrentTick] = useState<Tick | null>(null);
   const [prices, setPrices] = useState<number[]>([]);
@@ -81,7 +76,6 @@ export function useTicks(
   useEffect(() => {
     if (!ws || !isConnected || !activeSymbol) return;
     const socket = ws;
-    const owner = forgetChannelOwner.current;
     const symbol = activeSymbol.underlying_symbol;
     let disposed = false;
 
@@ -148,24 +142,17 @@ export function useTicks(
      * never cascade: one clear, one wake, one re-take per owner. Two rival
      * owners therefore cannot ping-pong.
      */
-    async function subscribeTicks(allowFamilyForget: boolean) {
+    async function subscribeTicks() {
       try {
         return await socket.subscribe({ ticks: symbol }, onTick);
       } catch (err) {
-        if (!allowFamilyForget) throw err;
-        if (!isDerivApiError(err) || err.code !== 'AlreadySubscribed') throw err;
-        const cleared = await socket.send({ forget_all: TICK_FAMILY }).then(
-          () => true,
-          () => false
-        );
-        // Only a clear the server actually performed can have collateral damage.
-        if (cleared) notifyStreamFamilyForgotten({ socket, family: TICK_FAMILY }, owner);
-        if (disposed) return null;
-        return await socket.subscribe({ ticks: symbol }, onTick);
+        // Identical subscriptions are multiplexed by DerivWS. Never clear the
+        // connection-wide ticks family to recover one symbol.
+        throw err;
       }
     }
 
-    async function subscribe(allowFamilyForget: boolean) {
+    async function subscribe() {
       const pending = pendingForgetRef.current;
       if (pending) {
         // Only a cancellation on *this* connection can collide with the requests
@@ -193,7 +180,7 @@ export function useTicks(
       pricesRef.current = historyPrices;
       setPrices([...historyPrices]);
 
-      const sub = await subscribeTicks(allowFamilyForget);
+      const sub = await subscribeTicks();
       if (!sub) return;
       if (disposed) {
         // Established after teardown: cancel it, and record the forget so the
@@ -209,8 +196,8 @@ export function useTicks(
     let inFlight: Promise<void> | null = null;
     let recoveryQueued = false;
 
-    const runSubscribe = (allowFamilyForget: boolean) => {
-      inFlight = subscribe(allowFamilyForget)
+    const runSubscribe = () => {
+      inFlight = subscribe()
         .catch(reportFailure)
         .finally(() => {
           inFlight = null;
@@ -244,21 +231,13 @@ export function useTicks(
         void unsubscribeRef.current();
         unsubscribeRef.current = null;
       }
-      runSubscribe(false);
+      runSubscribe();
     }
 
-    const onFamilyForgotten = (event: StreamFamilyForgottenEvent) => {
-      if (event.socket !== socket || event.family !== TICK_FAMILY) return;
-      recoverStream();
-    };
-
-    const stopListening = onStreamFamilyForgotten(owner, onFamilyForgotten);
-
-    runSubscribe(true);
+    runSubscribe();
 
     return () => {
       disposed = true;
-      stopListening();
       setCurrentTick(null);
       setPrices([]);
       forgetOwnStream();

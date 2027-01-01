@@ -15,6 +15,8 @@ export interface UseDerivWSOptions {
    * an account switch (must reconnect) from an OTP refresh (keep alive).
    */
   accountId?: string;
+  /** Obtain a fresh, single-use OTP URL before reconnecting an authenticated socket. */
+  getReconnectUrl?: () => Promise<string>;
 }
 
 interface UseDerivWSReturn {
@@ -34,7 +36,9 @@ interface UseDerivWSReturn {
  * - OTP refresh (url changes, same accountId): updateUrl() only — live socket untouched
  */
 export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
-  const { url, accountId } = options ?? {};
+  const { url, accountId, getReconnectUrl } = options ?? {};
+  const reconnectUrlProviderRef = useRef(getReconnectUrl);
+  reconnectUrlProviderRef.current = getReconnectUrl;
 
   const wsRef = useRef<DerivWS | null>(null);
   const listenersRef = useRef(new Set<() => void>());
@@ -58,6 +62,13 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
     let disposed = false;
 
     const instance = new DerivWS(url);
+    if (getReconnectUrl) {
+      instance.setReconnectUrlProvider(() => {
+        const provider = reconnectUrlProviderRef.current;
+        if (!provider) return Promise.reject(new Error('Reconnect URL provider is unavailable'));
+        return provider();
+      });
+    }
     wsRef.current = instance;
     listenersRef.current.forEach((l) => l());
 
