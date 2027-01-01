@@ -42,7 +42,7 @@ npm run dev
 1. Abrir a aba Mercados e conferir que os índices Volatility identificados como sintéticos entram no conjunto de mercados elegíveis mesmo se `exchange_is_open` vier inconsistente.
 2. Confirmar que a assinatura agrupada com a lista de símbolos é aceita pela conta e passa a entregar ticks com `tick.symbol`.
 3. Confirmar que um símbolo tradicional fechado aparece como indisponível individualmente, sem desconectar o WebSocket.
-4. Confirmar que os ticks de um símbolo sem `tick.symbol` continuam alimentando apenas o motor daquele símbolo.
+4. Confirmar que respostas de grupos chegam com `tick.symbol` para permitir o roteamento; no fallback de assinatura unitária, o símbolo conhecido completa a identificação quando esse campo estiver ausente.
 5. Trocar o símbolo do gráfico e verificar que o scanner reagrupa os mercados sem criar inscrições duplicadas.
 6. Manter compras automáticas desligadas durante a validação do scanner.
 
