@@ -7,6 +7,7 @@ import { PrequentialEngine } from '@/lib/ai/prequential-engine';
 import type { PrequentialSnapshot } from '@/lib/ai/prequential-engine';
 import { getContractFamilies, getStrategyAdapters, isContinuousSyntheticMarket } from '@/lib/ai/market-coordinator';
 import type { ContractFamily, MarketScannerRow, StrategyAdapterDescriptor } from '@/lib/ai/market-coordinator';
+import { SCANNER_STREAM_ROTATION_MS, SCANNER_STREAM_WINDOW_SIZE, selectScannerStreamWindow } from '@/lib/ai/scanner-stream-window';
 
 export interface MarketScannerState {
   status: 'IDLE' | 'SCANNING' | 'LIVE' | 'ERROR';
@@ -33,11 +34,8 @@ const HISTORY_COUNT = 240;
 const GENERAL_API_MIN_INTERVAL_MS = 450;
 const PERSIST_EVERY_TICKS = 30;
 const UI_FLUSH_INTERVAL_MS = 250;
-// Stay well below the session's live subscription ceiling. The scanner rotates
-// these windows so every eligible market receives live ticks without creating
-// one long-lived subscription for all 90+ symbols.
-const SCANNER_STREAM_WINDOW_SIZE = 24;
-const SCANNER_STREAM_ROTATION_MS = 20_000;
+// A bounded window is rotated so the scanner does not hold every universe
+// symbol open as a long-lived tick subscription.
 const TICKS_SUBSCRIPTION_CONCURRENCY = 3;
 const SYMBOL_PATTERN = /^\w{2,30}$/;
 
@@ -538,16 +536,13 @@ export function useMarketScanner(
             }
 
             const windowSize = Math.min(streamWindowSize, symbolsForStreaming.length);
-            const windowSymbols = symbolsForStreaming.length <= windowSize
-              ? symbolsForStreaming
-              : Array.from({ length: windowSize }, (_, index) =>
-                  symbolsForStreaming[(streamWindowOffset + index) % symbolsForStreaming.length]
-                );
-            if (symbolsForStreaming.length > windowSize) {
-              streamWindowOffset = (streamWindowOffset + windowSize) % symbolsForStreaming.length;
-            } else {
-              streamWindowOffset = 0;
-            }
+            const window = selectScannerStreamWindow(
+              symbolsForStreaming,
+              streamWindowOffset,
+              windowSize
+            );
+            const windowSymbols = window.symbols;
+            streamWindowOffset = window.nextOffset;
 
             const subscriptions = await subscribeMarketsIndividually(
               ws!,
@@ -555,7 +550,7 @@ export function useMarketScanner(
               (symbol, data) => processTick(symbol, data)
             );
             if (subscriptions.subscriptionLimitReached && streamWindowSize > 6) {
-              streamWindowSize = Math.max(6, Math.floor(windowSize / 2));
+              streamWindowSize = Math.max(1, Math.floor(windowSize / 2));
             }
 
             if (disposed || revision !== streamRevision) {
