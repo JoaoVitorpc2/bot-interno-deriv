@@ -235,13 +235,12 @@ async function subscribeMarketsWithFallback(
 export function useMarketScanner(
   ws: DerivWS | null,
   isConnected: boolean,
-  sharedSymbol: string | null = null
+  _sharedSymbol: string | null = null
 ): MarketScannerState {
-  // The chart owns one tick subscription. Keep its current symbol separately so
-  // chart navigation never tears down/rebuilds the entire 95-market scanner.
-  const sharedSymbolRef = useRef<string | null>(sharedSymbol);
-  const rebindStreamsRef = useRef<((familyWasForgotten?: boolean) => Promise<void>) | null>(null);
-  const [state, setState] = useState<MarketScannerState>({
+  // The scanner owns one reference to every eligible symbol stream. DerivWS
+  // multiplexes identical subscriptions with the chart, so chart navigation
+  // must not tear down and rebuild the full multi-market stream set.
+  const [state, setState = useState<MarketScannerState>({
     status: 'IDLE',
     universeCount: 0,
     watchedCount: 0,
@@ -250,21 +249,6 @@ export function useMarketScanner(
     liveCount: 0,
     streamWarning: null,
   });
-
-  useEffect(() => {
-    const previous = sharedSymbolRef.current;
-    sharedSymbolRef.current = sharedSymbol;
-    if (previous !== sharedSymbol) {
-      void rebindStreamsRef.current?.(false).catch((error) => {
-        setState((current) => ({
-          ...current,
-          status: 'ERROR',
-          error: error instanceof Error ? error.message : 'Falha ao atualizar os fluxos após mudar o ativo do gráfico.',
-          liveCount: 0,
-        }));
-      });
-    }
-  }, [sharedSymbol]);
 
   useEffect(() => {
     if (!ws || !isConnected) {
@@ -512,10 +496,6 @@ export function useMarketScanner(
 
             unsubscribers = subscriptions.unsubscribe;
             const rejected = subscriptions.rejectedSymbols;
-            const sharedSymbol = sharedSymbolRef.current;
-            const hasChartOwnedMarket = activeRuntimes.some(
-              (runtime) => runtime.symbol.underlying_symbol === sharedSymbol
-            );
             const streamWarning = rejected.length > 0
               ? `${liveSymbolSet.size}/${activeRuntimes.length} mercados já entregaram ticks ao vivo. ${rejected.length} símbolo(s) rejeitados: ${rejected.slice(0, 5).map((item) => `${item.symbol} (${item.reason})`).join('; ')}.`
               : subscriptions.alreadyOwnedSymbols.size > 0
@@ -525,9 +505,9 @@ export function useMarketScanner(
                   : null;
 
             // LIVE means subscription setup has completed, not that every market
-            // has emitted its first tick. liveCount is incremented only by tickHandler.
-            if (symbolsForStreaming.length === 0 && !hasChartOwnedMarket) {
-              throw new Error('Nenhum símbolo disponível para assinatura no scanner.');
+            // has emitted its first tick. liveCount increases only after a real tick.
+            if (symbolsForStreaming.length === 0) {
+              throw new Error('Nenhum mercado aberto elegível para assinatura no scanner.');
             }
             setState((current) => ({
               ...current,
@@ -542,7 +522,6 @@ export function useMarketScanner(
           return task;
         };
 
-        rebindStreamsRef.current = rebindScannerStreams;
         const streamOwner = {};
         stopFamilyListener = onStreamFamilyForgotten(streamOwner, (event) => {
           if (event.socket !== ws || event.family !== 'ticks' || disposed) return;
@@ -570,7 +549,6 @@ export function useMarketScanner(
           stopFamilyListener();
           stopFamilyListener = null;
         }
-        rebindStreamsRef.current = null;
         if (disposed) return;
         setState((current) => ({
           ...current,
@@ -586,7 +564,6 @@ export function useMarketScanner(
     return () => {
       disposed = true;
       streamRevision += 1;
-      rebindStreamsRef.current = null;
       if (stopFamilyListener) stopFamilyListener();
       if (uiFlushTimer !== null) clearTimeout(uiFlushTimer);
       pendingRows.clear();
