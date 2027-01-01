@@ -409,14 +409,14 @@ export function useMarketScanner(
         const liveSymbolSet = new Set<string>();
         const processTick = (fallbackSymbol: string | null, data: Record<string, unknown>) => {
           const tick = data.tick as
-            | { symbol?: string; quote?: number; pip_size?: number; epoch?: number }
+            | { symbol?: string; id?: string; quote?: number; pip_size?: number; epoch?: number }
             | undefined;
           const symbol = typeof tick?.symbol === 'string' ? tick.symbol : fallbackSymbol;
           if (disposed || !symbol || !tick || typeof tick.quote !== 'number') return;
           const runtime = engineMap.get(symbol);
           if (!runtime) return;
 
-          const tickKey = `${tick.epoch ?? 'no-epoch'}:${tick.quote}`;
+          const tickKey = tick.id ?? `${tick.epoch ?? 'no-epoch'}:${tick.quote}`;
           if (runtime.lastTickKey === tickKey) return;
           runtime.lastTickKey = tickKey;
 
