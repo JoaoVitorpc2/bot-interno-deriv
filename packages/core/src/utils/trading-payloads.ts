@@ -82,6 +82,10 @@ export function buildBuyRequest(
   return request;
 }
 
+/**
+ * Deriv account type is semantically DEMO/REAL. Normalize harmless formatting
+ * differences from account snapshots, but never infer DEMO from the login ID.
+ */
 export function isDemoAccountType(accountType: unknown): boolean {
-  return accountType === 'demo';
+  return typeof accountType === 'string' && accountType.trim().toLowerCase() === 'demo';
 }
