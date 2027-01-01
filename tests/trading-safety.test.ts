@@ -74,10 +74,15 @@ test('buy builder rejects malformed proposal identifiers and non-positive prices
   );
 });
 
-test('automatic execution account gate accepts DEMO only', () => {
+test('automatic execution account gate accepts normalized DEMO labels only', () => {
   assert.equal(isDemoAccountType('demo'), true);
+  assert.equal(isDemoAccountType('DEMO'), true);
+  assert.equal(isDemoAccountType(' Demo '), true);
   assert.equal(isDemoAccountType('real'), false);
+  assert.equal(isDemoAccountType('REAL'), false);
+  assert.equal(isDemoAccountType('virtual'), false);
   assert.equal(isDemoAccountType(undefined), false);
+  assert.equal(isDemoAccountType(null), false);
 });
 
 test('scanner stream windows rotate across all 95 symbols without gaps', () => {
