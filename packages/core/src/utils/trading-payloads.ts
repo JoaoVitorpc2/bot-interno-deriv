@@ -15,7 +15,7 @@ export function buildProposalRequest(
   if (params.basis !== 'stake') {
     throw new Error('The current New API proposal schema supports stake basis only.');
   }
-  if (!params.symbol || !/^\w{2,30}$/.test(params.symbol)) {
+  if (!params.symbol || !/^\\w{2,30}$/.test(params.symbol)) {
     throw new Error('A valid underlying symbol is required.');
   }
   if (!params.contractType || !params.currency) {
@@ -67,7 +67,7 @@ export function buildBuyRequest(
   proposal: Pick<ProposalInfo, 'id' | 'askPrice'> | { id: string; askPrice: number },
   passthrough?: Record<string, unknown>
 ): Record<string, unknown> {
-  if (!proposal.id || !/^[\w-]{32,128}$/.test(proposal.id)) {
+  if (!proposal.id || !/^[\\w-]{32,128}$/.test(proposal.id)) {
     throw new Error('A valid Deriv proposal ID is required for purchase.');
   }
   if (!Number.isFinite(proposal.askPrice) || proposal.askPrice <= 0) {
@@ -82,6 +82,10 @@ export function buildBuyRequest(
   return request;
 }
 
+/**
+ * Deriv account type is semantically DEMO/REAL. Normalize harmless formatting
+ * differences from account snapshots, but never infer DEMO from the login ID.
+ */
 export function isDemoAccountType(accountType: unknown): boolean {
-  return accountType === 'demo';
+  return typeof accountType === 'string' && accountType.trim().toLowerCase() === 'demo';
 }
