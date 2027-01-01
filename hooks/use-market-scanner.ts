@@ -240,7 +240,7 @@ export function useMarketScanner(
   // The scanner owns one reference to every eligible symbol stream. DerivWS
   // multiplexes identical subscriptions with the chart, so chart navigation
   // must not tear down and rebuild the full multi-market stream set.
-  const [state, setState = useState<MarketScannerState>({
+  const [state, setState] = useState<MarketScannerState>({
     status: 'IDLE',
     universeCount: 0,
     watchedCount: 0,
