@@ -65,8 +65,8 @@ function chooseScannerMarkets(symbols: ActiveSymbol[]): ActiveSymbol[] {
     .sort((left, right) => {
       const openDifference = Number(isMarketOpenForScanner(right)) - Number(isMarketOpenForScanner(left));
       if (openDifference !== 0) return openDifference;
-      const syntheticDifference = Number(isContinuousSyntheticMarket(right.market, right.submarket, right.subgroup)) -
-        Number(isContinuousSyntheticMarket(left.market, left.submarket, left.subgroup));
+      const syntheticDifference = Number(isContinuousSyntheticSymbol(right)) -
+        Number(isContinuousSyntheticSymbol(left));
       if (syntheticDifference !== 0) return syntheticDifference;
       return left.underlying_symbol.localeCompare(right.underlying_symbol);
     });
@@ -175,7 +175,7 @@ interface TickSubscriptionResult {
  * only an actual socket disconnect aborts the overall setup. The explicit
  * symbol argument also routes ticks if the API omits tick.symbol.
  */
-async function subscribeMarketsWithFallback(
+async function subscribeMarketsIndividually(
   ws: DerivWS,
   symbols: string[],
   handler: (symbol: string, data: Record<string, unknown>) => void
@@ -483,7 +483,7 @@ export function useMarketScanner(
             const symbolsForStreaming = activeRuntimes
               .filter((runtime) => isMarketOpenForScanner(runtime.symbol))
               .map((runtime) => runtime.symbol.underlying_symbol);
-            const subscriptions = await subscribeMarketsWithFallback(
+            const subscriptions = await subscribeMarketsIndividually(
               ws!,
               symbolsForStreaming,
               (symbol, data) => processTick(symbol, data)
