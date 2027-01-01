@@ -49,8 +49,7 @@ export function useOpenPositions(
   const [positions, setPositions] = useState<OpenPosition[]>([]);
   // Track pending removal timers keyed by contract_id
   const removalTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
-  // Track whether we have an active subscription so we can forget_all on cleanup
-  const isSubscribedRef = useRef(false);
+  const unsubscribeRef = useRef<(() => Promise<void>) | null>(null);
 
   const scheduleRemoval = useCallback((contractId: number) => {
     // Cancel any existing timer for this contract first
@@ -75,45 +74,34 @@ export function useOpenPositions(
 
     // Use global message listener — each open contract has its own subscription.id
     // so we can't use ws.subscribe() for all of them; onMessage catches everything.
-    const unsubscribeListener = ws.onMessage((data) => {
+
+
+    // Each component owns one reference-counted stream handler.
+    ws.subscribe({ proposal_open_contract: 1 }, (data) => {
       if (data.msg_type !== 'proposal_open_contract') return;
       const contract = data.proposal_open_contract as OpenPosition | undefined;
       if (!contract) return;
-
-      const isClosed =
-        !!contract.is_sold || !!contract.is_expired || contract.status !== 'open';
-
+      const isClosed = !!contract.is_sold || !!contract.is_expired || contract.status !== 'open';
       setPositions((prev) => {
         const map = new Map(prev.map((p) => [p.contract_id, p]));
-        // Always upsert the latest data (including exit_spot/exit_spot_time on close)
         map.set(contract.contract_id, contract);
         return Array.from(map.values());
       });
-
-      if (isClosed) {
-        // Schedule removal after TTL so exit markers are briefly visible
-        scheduleRemoval(contract.contract_id);
-      }
-    });
-
-    // Kick off subscription — server sends one message per open contract,
-    // each with its own subscription.id for live updates.
-    ws.send({ proposal_open_contract: 1, subscribe: 1 })
-      .then(() => { isSubscribedRef.current = true; })
-      .catch(() => {});
+      if (isClosed) scheduleRemoval(contract.contract_id);
+    }).then((subscription) => {
+      if (disposed) void subscription.unsubscribe();
+      else unsubscribeRef.current = subscription.unsubscribe;
+    }).catch(() => {});
 
     return () => {
-      unsubscribeListener();
       // Clear all pending removal timers on cleanup
       timers.forEach((t) => clearTimeout(t));
       timers.clear();
       setPositions([]);
-      // Cancel all open-contract streams on the server so the next mount
-      // can re-subscribe without hitting AlreadySubscribed.
-      if (isSubscribedRef.current && ws.isConnected) {
-        ws.send({ forget_all: 'proposal_open_contract' }).catch(() => {});
+      if (unsubscribeRef.current) {
+        void unsubscribeRef.current();
+        unsubscribeRef.current = null;
       }
-      isSubscribedRef.current = false;
     };
   }, [ws, isConnected, isAuthenticated, scheduleRemoval]);
 

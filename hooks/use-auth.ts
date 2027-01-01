@@ -10,6 +10,7 @@ import {
   getWebSocketOTP,
   logout as coreLogout,
   getAuthInfo,
+  getStoredAuthInfo,
   getDerivAccounts,
   getActiveLoginId,
   storeDerivAccounts,
@@ -130,6 +131,7 @@ export interface UseAuthReturn {
   activeAccount: DerivAccount | null;
   activeAccountId: string | null;
   wsUrl: string | undefined;
+  getReconnectWsUrl: () => Promise<string>;
   login: () => Promise<void>;
   signUp: () => Promise<void>;
   logout: () => void;
@@ -164,6 +166,19 @@ export function useAuth(): UseAuthReturn {
     },
     []
   );
+
+  // Authenticated WS OTP URLs are single-use. Re-fetch one for every new
+  // connection and refresh the OAuth token first when it is near expiry.
+  const getReconnectWsUrl = useCallback(async (): Promise<string> => {
+    const accountId = activeAccountIdRef.current;
+    let authInfo = getStoredAuthInfo();
+    if (!authInfo || !accountId) throw new Error('Authenticated session is unavailable');
+
+    if (authInfo.expires_at && authInfo.expires_at * 1000 <= Date.now() + 60_000) {
+      authInfo = await refreshAccessToken(authInfo.refresh_token, getAuthConfig().clientId);
+    }
+    return fetchOTPUrl(accountId, authInfo);
+  }, [fetchOTPUrl]);
 
   // Complete auth: fetch accounts → get OTP → set WS URL
   const completeAuth = useCallback(
@@ -405,6 +420,7 @@ export function useAuth(): UseAuthReturn {
     activeAccount,
     activeAccountId,
     wsUrl,
+    getReconnectWsUrl,
     login,
     signUp,
     logout,

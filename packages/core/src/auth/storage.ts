@@ -61,13 +61,23 @@ export function storeAuthInfo(authInfo: AuthInfo): void {
   localStorage.setItem(AUTH_INFO_KEY, JSON.stringify(authInfo));
 }
 
-export function getAuthInfo(): AuthInfo | null {
+export function getStoredAuthInfo(): AuthInfo | null {
   const raw = localStorage.getItem(AUTH_INFO_KEY);
   if (!raw) return null;
 
-  const authInfo: AuthInfo = JSON.parse(raw);
+  try {
+    return JSON.parse(raw) as AuthInfo;
+  } catch {
+    localStorage.removeItem(AUTH_INFO_KEY);
+    return null;
+  }
+}
+
+export function getAuthInfo(): AuthInfo | null {
+  const authInfo = getStoredAuthInfo();
+  if (!authInfo) return null;
   if (authInfo.expires_at && Date.now() > authInfo.expires_at * 1000) {
-    return null; // Token expired
+    return null;
   }
   return authInfo;
 }
