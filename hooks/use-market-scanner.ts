@@ -156,15 +156,30 @@ function isAlreadySubscribedError(error: unknown): boolean {
 function isMarketClosedError(error: unknown): boolean {
   const code = getApiErrorCode(error);
   const message = error instanceof Error ? error.message : String(error);
-  return code === 'MarketIsClosed' || /this market is presently closed|market is closed/i.test(mess/**
- * Subscribe to a bounded window of symbols using one validated request per
- * symbol. Do not send a ticks array here: although the published request schema
- * lists an array variant, the connected Deriv WebSocket has rejected that shape
- * with "Input validation failed: ticks" in runtime testing.
+  return code === 'MarketIsClosed' || /this market is presently closed|market is closed/i.test(message);
+}
+
+function waitBriefly(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface TickSubscriptionResult {
+  subscribedSymbols: Set<string>;
+  alreadyOwnedSymbols: Set<string>;
+  rejectedSymbols: Array<{ symbol: string; reason: string }>;
+  unsubscribe: Array<() => Promise<void>>;
+  subscriptionLimitReached: boolean;
+}
+
+/**
+ * Subscribe to a bounded window of symbols using one request per symbol.
+ * The runtime socket returned "Input validation failed: ticks" for an array
+ * even though the published schema lists an array variant, so this path keeps
+ * each request to the documented single-symbol example.
  *
- * The scanner rotates windows instead of trying to keep all 90+ markets
- * subscribed at once. A subscription-limit error stops the current window
- * immediately so we do not amplify the server's limit with retries.
+ * The scanner rotates windows instead of holding 90+ subscriptions at once.
+ * A subscription-limit error stops the current window immediately; it is not
+ * retried or expanded into more requests.
  */
 async function subscribeMarketsIndividually(
   ws: DerivWS,
@@ -196,8 +211,7 @@ async function subscribeMarketsIndividually(
 
       const code = getApiErrorCode(error);
       const message = error instanceof Error ? error.message : String(error);
-      if (/subscription.?limit|too many subscriptions|maximum.{0,24}subscriptions|subscriptions.{0,24}limit/i
-        .test(code + " " + message)) {
+      if (/subscription.?limit|too many subscriptions|maximum.{0,24}subscriptions|subscriptions.{0,24}limit/i.test(code + ' ' + message)) {
         result.subscriptionLimitReached = true;
         result.rejectedSymbols.push({
           symbol,
@@ -214,7 +228,7 @@ async function subscribeMarketsIndividually(
       result.rejectedSymbols.push({
         symbol,
         reason: isMarketClosedError(error)
-          ? \`A Deriv informou que \${symbol} está fechado neste momento.\`
+          ? 'A Deriv informou que ' + symbol + ' está fechado neste momento.'
           : message || 'A Deriv rejeitou a assinatura deste símbolo.',
       });
     }
@@ -234,22 +248,6 @@ async function subscribeMarketsIndividually(
     throw error;
   }
 
-  return result;
-}
-      result.alreadyOwnedSymbols.add(group[0]);
-        return;
-      }
-
-      for (const symbol of group) {
-        result.rejectedSymbols.push({
-          symbol,
-          reason: message || 'A Deriv rejeitou o fluxo de ticks deste mercado.',
-        });
-      }
-    }
-  };
-
-  await subscribeGroup(validSymbols);
   return result;
 }
 
