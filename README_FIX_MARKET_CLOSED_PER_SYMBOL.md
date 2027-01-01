@@ -2,7 +2,7 @@
 
 ## Causa encontrada no scanner
 
-A implementação inicial criava uma assinatura persistente de ticks por símbolo. A concorrência de abertura era limitada, mas o total continuava crescendo até tentar assinar dezenas de mercados ao mesmo tempo, chegando a `subscription limit exceeded`. A documentação atual da New API permite que `ticks` seja um símbolo ou uma lista de símbolos: https://developers.deriv.com/schemas/ticks_request.schema.json.
+A implementação inicial criava uma assinatura persistente por símbolo. A concorrência de abertura era limitada, mas o total continuava crescendo até atingir `subscription limit exceeded`. Embora o schema publicado liste `ticks` como string ou array, o WebSocket usado pelo aplicativo rejeitou o array em execução com `Input validation failed: ticks`; por isso a correção não depende desse formato.
 
 Além disso:
 - `contracts_for` era consultado indiscriminadamente para símbolos de bolsas fechadas;
@@ -12,15 +12,15 @@ Além disso:
 
 ## Correções
 
-- Usa uma assinatura agrupada `{ ticks: [symbols...] }` para o universo elegível, reduzindo dezenas de inscrições persistentes a um fluxo agrupado. A solicitação de ticks da New API documenta `ticks` como string ou array de strings.
-- Se a Deriv rejeitar um grupo por `MarketIsClosed` ou `AlreadySubscribed`, divide somente esse grupo para isolar os símbolos afetados.
-- Se a API informar limite de assinaturas, interrompe novas tentativas; não divide nem amplia a quantidade de inscrições nesse caso.
-- Cada tick do grupo é roteado por `tick.symbol`; grupos unitários também usam o símbolo conhecido como fallback quando necessário.
+- Mantém no máximo uma janela de 24 assinaturas individuais do scanner por vez, com concorrência de abertura limitada.
+- Alterna a janela a cada 20 segundos, cancelando os fluxos anteriores antes de inscrever os próximos símbolos.
+- Exclui o símbolo selecionado no gráfico, porque `useTicks` já mantém esse fluxo na mesma conexão.
+- Ao detectar limite de assinaturas, interrompe novas tentativas e reduz a janela para os próximos ciclos.
+- Cada callback individual encaminha o tick ao motor do símbolo correto, inclusive quando `tick.symbol` é omitido.
 - Deduplicação por ID do tick quando disponível.
 - `MarketIsClosed` é isolado ao símbolo afetado; a conexão compartilhada não é encerrada.
 - `contracts_for` só é consultado para mercados que o scanner classifica como abertos.
 - A classificação de sintéticos considera market, submarket, subgroup, tipo do símbolo, código e nome, incluindo Volatility 10/25/50/75/100 e seus códigos usuais.
-- O scanner exclui o símbolo atualmente selecionado no gráfico, pois `useTicks` já mantém esse fluxo na mesma conexão. Ao trocar o ativo do gráfico, o scanner refaz apenas seu grupo e inclui o antigo ativo novamente, evitando inscrição duplicada.
 - Erros `MarketIsClosed` deixam de gerar alertas globais repetitivos. Eles continuam sendo tratados no contexto do símbolo/operação.
 
 ## Validação local (Termux)
@@ -40,10 +40,10 @@ npm run dev
 ## Critérios de validação funcional
 
 1. Abrir a aba Mercados e conferir que os índices Volatility identificados como sintéticos entram no conjunto de mercados elegíveis mesmo se `exchange_is_open` vier inconsistente.
-2. Confirmar que a assinatura agrupada com a lista de símbolos é aceita pela conta e passa a entregar ticks com `tick.symbol`.
+2. Confirmar que o scanner mantém apenas uma janela limitada de assinaturas individuais e alterna para outros símbolos após 20 segundos.
 3. Confirmar que um símbolo tradicional fechado aparece como indisponível individualmente, sem desconectar o WebSocket.
-4. Confirmar que respostas de grupos chegam com `tick.symbol` para permitir o roteamento; no fallback de assinatura unitária, o símbolo conhecido completa a identificação quando esse campo estiver ausente.
-5. Trocar o símbolo do gráfico e verificar que o scanner reagrupa os mercados sem criar inscrições duplicadas.
+4. Confirmar que os callbacks individuais encaminham os ticks ao motor do símbolo correto, mesmo quando `tick.symbol` estiver ausente.
+5. Trocar o símbolo do gráfico e verificar que o scanner exclui o ativo do gráfico da própria janela sem criar inscrições duplicadas.
 6. Manter compras automáticas desligadas durante a validação do scanner.
 
 A API continua sendo a autoridade final para aceitar uma proposta e uma compra específica. A classificação 24/7 evita aplicar horários de bolsa convencionais a índices sintéticos, mas não força uma operação que a Deriv rejeite.
