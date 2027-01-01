@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from 'react';
 import type { DerivWS } from '../ws';
 import type { ProposalResponse, ProposalInfo, ProposalParams } from '../types';
+import { buildProposalRequest } from '../utils/trading-payloads';
 
 interface UseProposalReturn {
   proposal: ProposalInfo | null;
@@ -29,25 +30,7 @@ export function useProposal(
 
     let cancelled = false;
 
-    const payload: Record<string, unknown> = {
-      proposal: 1,
-      amount: params.amount,
-      basis: params.basis,
-      contract_type: params.contractType,
-      currency: params.currency,
-      underlying_symbol: params.symbol,
-    };
-
-    if (params.dateExpiry !== undefined) {
-      payload.date_expiry = params.dateExpiry;
-    } else {
-      payload.duration = params.duration;
-      payload.duration_unit = params.durationUnit;
-    }
-
-    if (params.barrier !== undefined) {
-      payload.barrier = params.barrier;
-    }
+    const payload = buildProposalRequest(params);
 
     ws.subscribe(payload, (data) => {
       if (cancelled) return;
