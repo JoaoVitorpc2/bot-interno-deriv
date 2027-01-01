@@ -466,10 +466,10 @@ export function useMarketScanner(
 
         const tickHandler = (data: Record<string, unknown>) => {
           const tick = data.tick as { symbol?: string } | undefined;
-          // The chart's legacy/shared feed may omit tick.symbol. In that case
-          // the currently selected chart symbol is the only safe fallback.
-          const fallback = typeof tick?.symbol === 'string' ? tick.symbol : sharedSymbolRef.current;
-          if (fallback) processTick(fallback, data);
+          // Only the server-provided symbol is safe in a connection-wide
+          // listener. Symbol-less frames are routed by the per-subscription
+          // callback, which has an unambiguous symbol context.
+          if (typeof tick?.symbol === 'string') processTick(tick.symbol, data);
         };
 
         removeGlobalTickHandler = ws!.onMessage(tickHandler);
