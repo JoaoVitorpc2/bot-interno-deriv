@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { onStreamFamilyForgotten } from '@deriv/core';
 import type { ActiveSymbol, ContractsForResponse, DerivWS, TicksHistoryResponse } from '@deriv/core';
 import { PrequentialEngine } from '@/lib/ai/prequential-engine';
@@ -33,7 +33,6 @@ const HISTORY_COUNT = 240;
 const GENERAL_API_MIN_INTERVAL_MS = 450;
 const PERSIST_EVERY_TICKS = 30;
 const UI_FLUSH_INTERVAL_MS = 250;
-const TICKS_SUBSCRIPTION_CONCURRENCY = 4;
 const SYMBOL_PATTERN = /^\w{2,30}$/;
 
 function isContinuousSyntheticSymbol(symbol: ActiveSymbol): boolean {
@@ -166,16 +165,16 @@ interface TickSubscriptionResult {
 }
 
 /**
- * Deriv's ticks request takes one symbol per request. Do not send arrays and
- * recursively split them: that creates avoidable validation failures and can
- * turn one closed market in a batch into a cascade of retries.
+ * Subscribe to the scanner universe using Deriv's multi-symbol ticks request.
+ * The current New API accepts either one symbol or an array in the ticks field.
  *
- * Each symbol is subscribed independently with bounded concurrency. A
- * MarketIsClosed/validation/duplicate response is isolated to that symbol;
- * only an actual socket disconnect aborts the overall setup. The explicit
- * symbol argument also routes ticks if the API omits tick.symbol.
+ * A grouped request uses one server subscription for many symbols, avoiding
+ * one long-lived server subscription per market. If a group is rejected because
+ * one symbol is closed or already subscribed elsewhere, split only that group
+ * to isolate the affected symbol. A subscription-capacity error is terminal:
+ * do not split/retry it, because that would create even more subscriptions.
  */
-async function subscribeMarketsIndividually(
+async function subscribeMarketsGrouped(
   ws: DerivWS,
   symbols: string[],
   handler: (symbol: string, data: Record<string, unknown>) => void
@@ -194,48 +193,77 @@ async function subscribeMarketsIndividually(
     }
   }
 
-  const subscribeOne = async (symbol: string): Promise<void> => {
+  let subscriptionLimitReached = false;
+
+  const subscribeGroup = async (group: string[]): Promise<void> => {
+    if (group.length === 0 || subscriptionLimitReached) return;
+
     try {
-      const subscription = await ws.subscribe({ ticks: symbol }, (data) => handler(symbol, data));
+      const payload = group.length === 1 ? { ticks: group[0] } : { ticks: group };
+      const subscription = await ws.subscribe(payload, (data) => {
+        const tick = data.tick as { symbol?: string } | undefined;
+        if (typeof tick?.symbol === 'string') {
+          handler(tick.symbol, data);
+        } else if (group.length === 1) {
+          // A single-symbol response can omit tick.symbol; the owning
+          // subscription still provides an unambiguous routing context.
+          handler(group[0], data);
+        }
+      });
+
       result.unsubscribe.push(subscription.unsubscribe);
-      result.subscribedSymbols.add(symbol);
+      for (const symbol of group) result.subscribedSymbols.add(symbol);
     } catch (error) {
-      // A symbol-level API error must never tear down the shared WebSocket or
-      // cancel subscriptions that were already established for other markets.
       if (!ws.isConnected) throw error;
-      if (isAlreadySubscribedError(error)) {
-        result.alreadyOwnedSymbols.add(symbol);
+
+      const code = getApiErrorCode(error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (/subscription.?limit|too many subscriptions|maximum.{0,24}subscriptions|subscriptions.{0,24}limit/i
+        .test(code + " " + message)) {
+        subscriptionLimitReached = true;
+        for (const symbol of group) {
+          result.rejectedSymbols.push({ symbol, reason: message || 'Limite de assinaturas da Deriv atingido.' });
+        }
         return;
       }
-      result.rejectedSymbols.push({
-        symbol,
-        reason: isMarketClosedError(error)
-          ? `A Deriv informou que ${symbol} está fechado neste momento.`
-          : error instanceof Error ? error.message : 'A Deriv rejeitou a assinatura deste símbolo.',
-      });
+
+      // A duplicate or closed symbol can invalidate a multi-symbol request.
+      // Split only these symbol-specific failures; never fan out after a
+      // subscription-limit response.
+      const closed = isMarketClosedError(error);
+      const duplicate = isAlreadySubscribedError(error);
+      if (group.length > 1 && (closed || duplicate)) {
+        const middle = Math.ceil(group.length / 2);
+        await subscribeGroup(group.slice(0, middle));
+        if (!subscriptionLimitReached) {
+          await waitBriefly(75);
+          await subscribeGroup(group.slice(middle));
+        }
+        return;
+      }
+
+      if (duplicate && group.length === 1) {
+        result.alreadyOwnedSymbols.add(group[0]);
+        return;
+      }
+
+      for (const symbol of group) {
+        result.rejectedSymbols.push({
+          symbol,
+          reason: message || 'A Deriv rejeitou o fluxo de ticks deste mercado.',
+        });
+      }
     }
   };
 
-  try {
-    for (let index = 0; index < validSymbols.length; index += TICKS_SUBSCRIPTION_CONCURRENCY) {
-      const batch = validSymbols.slice(index, index + TICKS_SUBSCRIPTION_CONCURRENCY);
-      await Promise.all(batch.map(subscribeOne));
-      if (index + TICKS_SUBSCRIPTION_CONCURRENCY < validSymbols.length) {
-        await waitBriefly(75);
-      }
-    }
-  } catch (error) {
-    await Promise.allSettled(result.unsubscribe.map((unsubscribe) => unsubscribe()));
-    throw error;
-  }
-
+  await subscribeGroup(validSymbols);
   return result;
 }
 
 export function useMarketScanner(
   ws: DerivWS | null,
   isConnected: boolean,
-  _sharedSymbol: string | null = null
+  sharedSymbol: string | null = null
 ): MarketScannerState {
   // The scanner owns one reference to every eligible symbol stream. DerivWS
   // multiplexes identical subscriptions with the chart, so chart navigation
@@ -249,6 +277,25 @@ export function useMarketScanner(
     liveCount: 0,
     streamWarning: null,
   });
+
+
+  const sharedSymbolRef = useRef<string | null>(sharedSymbol);
+  const rebindStreamsRef = useRef<((familyWasForgotten?: boolean) => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    const previous = sharedSymbolRef.current;
+    sharedSymbolRef.current = sharedSymbol;
+    if (previous !== sharedSymbol) {
+      void rebindStreamsRef.current?.(false).catch((error) => {
+        setState((current) => ({
+          ...current,
+          status: 'ERROR',
+          error: error instanceof Error ? error.message : 'Falha ao atualizar os fluxos após mudar o ativo do gráfico.',
+          liveCount: 0,
+        }));
+      });
+    }
+  }, [sharedSymbol]);
 
   useEffect(() => {
     if (!ws || !isConnected) {
@@ -482,8 +529,12 @@ export function useMarketScanner(
 
             const symbolsForStreaming = activeRuntimes
               .filter((runtime) => isMarketOpenForScanner(runtime.symbol))
-              .map((runtime) => runtime.symbol.underlying_symbol);
-            const subscriptions = await subscribeMarketsIndividually(
+              .map((runtime) => runtime.symbol.underlying_symbol)
+              // useTicks already owns the currently selected chart symbol.
+              // Excluding it avoids a duplicate subscription on the same socket;
+              // the connection-wide listener above still routes its live ticks.
+              .filter((symbol) => symbol !== sharedSymbolRef.current);
+            const subscriptions = await subscribeMarketsGrouped(
               ws!,
               symbolsForStreaming,
               (symbol, data) => processTick(symbol, data)
@@ -522,6 +573,7 @@ export function useMarketScanner(
           return task;
         };
 
+        rebindStreamsRef.current = rebindScannerStreams;
         const streamOwner = {};
         stopFamilyListener = onStreamFamilyForgotten(streamOwner, (event) => {
           if (event.socket !== ws || event.family !== 'ticks' || disposed) return;
@@ -563,6 +615,7 @@ export function useMarketScanner(
     void startScanner();
     return () => {
       disposed = true;
+      rebindStreamsRef.current = null;
       streamRevision += 1;
       if (stopFamilyListener) stopFamilyListener();
       if (uiFlushTimer !== null) clearTimeout(uiFlushTimer);
