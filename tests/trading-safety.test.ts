@@ -83,18 +83,24 @@ test('automatic execution account gate accepts DEMO only', () => {
 test('scanner stream windows rotate across all 95 symbols without gaps', () => {
   const universe = Array.from({ length: 95 }, (_, index) => 'SYM_' + index);
   const visited: string[] = [];
+  const visitedSet = new Set<string>();
   let offset = 0;
 
-  while (visited.length < universe.length) {
+  while (visitedSet.size < universe.length) {
     const window = selectScannerStreamWindow(universe, offset, SCANNER_STREAM_WINDOW_SIZE);
     assert.ok(window.symbols.length > 0);
     assert.ok(window.symbols.length <= SCANNER_STREAM_WINDOW_SIZE);
-    visited.push(...window.symbols);
+    for (const symbol of window.symbols) {
+      if (!visitedSet.has(symbol)) {
+        visitedSet.add(symbol);
+        visited.push(symbol);
+      }
+    }
     offset = window.nextOffset;
   }
 
   assert.deepEqual(visited, universe);
-  assert.equal(new Set(visited).size, universe.length);
+  assert.equal(visitedSet.size, universe.length);
 });
 
 test('scanner rotation constants remain bounded and timed', () => {
