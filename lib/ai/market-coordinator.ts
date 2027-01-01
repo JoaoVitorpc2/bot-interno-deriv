@@ -17,6 +17,8 @@ export interface MarketScannerRow {
   submarket: string;
   pipSize: number;
   exchangeIsOpen: boolean;
+  /** True when the Deriv symbol belongs to a continuously traded synthetic family. */
+  isContinuousSynthetic?: boolean;
   /** False means the symbol was loaded historically but its live ticks subscription failed. */
   isStreaming?: boolean;
   quote: number | null;
@@ -39,14 +41,30 @@ export interface MarketScannerRow {
  * hours to them. The API proposal response remains the final authority for an
  * individual contract, and suspended symbols are filtered before this layer.
  */
-export function isContinuousSyntheticMarket(market: string, submarket = '', subgroup = ''): boolean {
-  const normalizedMarket = market.trim().toLowerCase().replace(/[ -]+/g, '_');
-  const normalizedSubmarket = submarket.trim().toLowerCase().replace(/[ -]+/g, '_');
-  const normalizedSubgroup = subgroup.trim().toLowerCase().replace(/[ -]+/g, '_');
-  return normalizedMarket === 'synthetic_index' ||
-    normalizedMarket === 'synthetic_indices' ||
-    normalizedSubmarket === 'synthetic_indices' ||
-    normalizedSubgroup === 'synthetics';
+export function isContinuousSyntheticMarket(
+  market: string,
+  submarket = '',
+  subgroup = '',
+  underlyingSymbol = '',
+  underlyingSymbolType = '',
+  displayName = ''
+): boolean {
+  const normalize = (value: string) => value.trim().toLowerCase().replace(/[ -]+/g, '_');
+  const labels = [market, submarket, subgroup, underlyingSymbolType, displayName].map(normalize);
+  const hasSyntheticCategory = labels.some((value) =>
+    value === 'synthetic_index' ||
+    value === 'synthetic_indices' ||
+    value.includes('synthetic')
+  );
+
+  // Explicit Deriv Volatility symbol codes and display names are also a reliable
+  // family identifier when category metadata is incomplete or inconsistently cased.
+  const symbol = underlyingSymbol.trim().toUpperCase();
+  const volatilityCode = /^(?:1HZ)?(?:10|25|50|75|100)V$/.test(symbol) ||
+    /^R_(?:10|25|50|75|100)$/.test(symbol);
+  const volatilityName = /\bvolatility\s+(?:10|25|50|75|100)\b/i.test(displayName);
+
+  return hasSyntheticCategory || volatilityCode || volatilityName;
 }
 
 export interface MarketCoordinatorDecision {
@@ -54,6 +72,7 @@ export interface MarketCoordinatorDecision {
   symbol: string | null;
   marketName: string | null;
   marketCategory?: string | null;
+  continuousSynthetic?: boolean;
   strategy: string | null;
   contractType: string | null;
   barrier: number | undefined;
@@ -242,7 +261,8 @@ export function coordinateMarkets(
     // Do not discard them because an ordinary exchange-hours flag is stale or
     // reports a holiday/weekend closure. The live tick and fresh proposal checks
     // remain mandatory before the executor can buy.
-    const continuousSynthetic = isContinuousSyntheticMarket(market.market, market.submarket);
+    const continuousSynthetic = market.isContinuousSynthetic === true ||
+      isContinuousSyntheticMarket(market.market, market.submarket);
     if (!market.exchangeIsOpen && !continuousSynthetic) {
       diagnostics.closedMarkets += 1;
       continue;
@@ -355,6 +375,8 @@ export function coordinateMarkets(
     symbol: chosen.market.symbol,
     marketName: chosen.market.name,
     marketCategory: chosen.market.market,
+    continuousSynthetic: chosen.market.isContinuousSynthetic === true ||
+      isContinuousSyntheticMarket(chosen.market.market, chosen.market.submarket),
     strategy: chosen.strategy,
     contractType: chosen.contractType,
     barrier: chosen.barrier,

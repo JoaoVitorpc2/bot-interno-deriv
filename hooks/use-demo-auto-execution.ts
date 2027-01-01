@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isDerivApiError } from '@deriv/core';
+import { buildBuyRequest, buildProposalRequest as buildDerivProposalRequest, isDemoAccountType, isDerivApiError } from '@deriv/core';
 import type { DerivAccount, DerivWS } from '@deriv/core';
 import type { DailyTradingJournalResult } from '@/hooks/use-daily-trading-journal';
 import type { MarketCoordinatorDecision } from '@/lib/ai/market-coordinator';
@@ -237,7 +237,7 @@ export function useDemoAutoExecution(args: {
     }
     if (nextAccountId) previousAccountIdRef.current = nextAccountId;
 
-    if (account?.account_type !== 'demo' && enabledRef.current) {
+    if (!isDemoAccountType(account?.account_type) && enabledRef.current) {
       enabledRef.current = false;
       setEnabledState(false);
       setStatus('BLOCKED');
@@ -252,7 +252,7 @@ export function useDemoAutoExecution(args: {
   }, [account]);
 
   const setEnabled = useCallback((next: boolean) => {
-    if (next && account?.account_type !== 'demo') {
+    if (next && !isDemoAccountType(account?.account_type)) {
       setEnabledState(false);
       enabledRef.current = false;
       setStatus('BLOCKED');
@@ -309,7 +309,7 @@ export function useDemoAutoExecution(args: {
       setMessage('Compra anterior sem confirmação. Executor travado para evitar duplicidade.');
       return;
     }
-    if (account?.account_type !== 'demo') {
+    if (!isDemoAccountType(account?.account_type)) {
       setStatus('BLOCKED');
       setMessage('Conta real detectada. Nenhuma compra automática será enviada.');
       setEnabledState(false);
@@ -421,31 +421,28 @@ export function useDemoAutoExecution(args: {
           return resolveContractDuration(contract);
         };
 
-        const buildProposalRequest = (duration: ReturnType<typeof resolveContractDuration>) => {
-          const request: Record<string, unknown> = {
-            proposal: 1,
+        const buildProposalRequest = (duration: ReturnType<typeof resolveContractDuration>) =>
+          buildDerivProposalRequest({
+            contractType: candidateContractType,
+            symbol: candidateSymbol,
             amount,
-            basis: 'stake',
-            contract_type: candidateContractType,
-            currency: account.currency,
-            underlying_symbol: candidateSymbol,
             duration: duration.duration,
-            duration_unit: duration.durationUnit,
-            passthrough: {
-              source: 'bot-interno-ai',
-              mode: 'demo',
-              coordinator: true,
-              neural_probability: neuralProbability,
-              duration_source: duration.source,
-              duration_min: duration.minLabel,
-              duration_max: duration.maxLabel,
-            },
-          };
-          if (decision.barrier !== undefined && ['DIGITOVER', 'DIGITUNDER', 'DIGITMATCH', 'DIGITDIFF'].includes(candidateContractType)) {
-            request.barrier = String(decision.barrier);
-          }
-          return request;
-        };
+            durationUnit: duration.durationUnit,
+            basis: 'stake',
+            currency: account.currency,
+            ...(decision.barrier !== undefined &&
+              ['DIGITOVER', 'DIGITUNDER', 'DIGITMATCH', 'DIGITDIFF'].includes(candidateContractType)
+              ? { barrier: decision.barrier }
+              : {}),
+          }, {
+            source: 'bot-interno-ai',
+            mode: 'demo',
+            coordinator: true,
+            neural_probability: neuralProbability,
+            duration_source: duration.source,
+            duration_min: duration.minLabel,
+            duration_max: duration.maxLabel,
+          });
 
         let allowedDuration = await loadAllowedDuration();
         let proposalReply: ProposalReply;
@@ -488,7 +485,8 @@ export function useDemoAutoExecution(args: {
         // negative-expectancy trades; DEMO-only account gating remains mandatory.
 
         if (!enabledRef.current) throw new Error('Execução pausada antes do envio da compra.');
-        if (accountRef.current?.account_type !== 'demo' || accountRef.current.account_id !== account.account_id) {
+        const activeAccount = accountRef.current;
+        if (!activeAccount || !isDemoAccountType(activeAccount.account_type) || activeAccount.account_id !== account.account_id) {
           throw new Error('A conta DEMO mudou ou deixou de estar ativa.');
         }
 
@@ -501,11 +499,17 @@ export function useDemoAutoExecution(args: {
         }
         buyRequestSent = true;
         setMessage('Proposta válida recebida. Enviando compra DEMO uma única vez…');
-        const buyReply = await ws.send<BuyReply>({
-          buy: proposal.id,
-          price: proposal.ask_price,
-          passthrough: { source: 'bot-interno-ai', mode: 'demo', symbol: candidateSymbol, contract_type: candidateContractType, duration: allowedDuration.duration, duration_unit: allowedDuration.durationUnit },
-        });
+        const buyReply = await ws.send<BuyReply>(buildBuyRequest({
+          id: proposal.id,
+          askPrice: proposal.ask_price,
+        }, {
+          source: 'bot-interno-ai',
+          mode: 'demo',
+          symbol: candidateSymbol,
+          contract_type: candidateContractType,
+          duration: allowedDuration.duration,
+          duration_unit: allowedDuration.durationUnit,
+        }));
         if (!buyReply.buy?.contract_id) {
           throw new Error('A compra não foi confirmada pela Deriv. O executor ficará bloqueado para evitar duplicidade.');
         }
@@ -544,7 +548,7 @@ export function useDemoAutoExecution(args: {
         } else {
           setStatus('ERROR');
           if (isDerivApiError(error) && error.code === 'MarketIsClosed') {
-            const synthetic = decision.marketCategory === 'synthetic_index';
+            const synthetic = decision.continuousSynthetic === true;
             setMessage(synthetic
               ? `A Deriv rejeitou a proposta de ${candidateSymbol} com MarketIsClosed. Índices sintéticos são normalmente 24/7; o executor não enviou compra e continuará exigindo tick ao vivo e proposta válida. Confira se o símbolo retornado pela Deriv está ativo para este contrato.`
               : `A Deriv informou que ${candidateSymbol} está fechado neste momento. Nenhuma compra foi enviada; o coordenador deverá selecionar outro mercado elegível.`);

@@ -106,6 +106,17 @@ export function useBaseTrading({
         });
         return;
       }
+      // MarketIsClosed is a per-symbol availability result, not a WebSocket
+      // failure. The multi-market scanner records it against the affected
+      // symbol and keeps every other market stream alive; do not emit a global
+      // toast for each of the dozens of closed exchange symbols in the universe.
+      if (err.code === 'MarketIsClosed') {
+        console.info('[useBaseTrading] market closed for one symbol; shared socket remains available', {
+          msgType,
+          message: err.message,
+        });
+        return;
+      }
       toast.error(localize('Error'), {
         // API message when present; app-authored fallback otherwise.
         description: err.message ?? localize('Unexpected error occurred. Please try again.'),

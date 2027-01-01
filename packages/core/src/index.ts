@@ -68,6 +68,7 @@ export { getAuthBaseUrl, getApiBaseUrl, getPublicWsUrl } from './config';
 
 // Utils
 export { pickDefaultSymbol } from './utils/pick-default-symbol';
+export { buildProposalRequest, buildBuyRequest, isDemoAccountType } from './utils/trading-payloads';
 
 // WebSocket
 export { DerivWS, DerivApiError, isDerivApiError } from './ws';

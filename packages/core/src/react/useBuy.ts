@@ -3,6 +3,7 @@
 import { useState, useCallback } from 'react';
 import type { DerivWS } from '../ws';
 import type { ProposalInfo, BuyResponse, BuyResult } from '../types';
+import { buildBuyRequest } from '../utils/trading-payloads';
 
 interface UseBuyReturn {
   buyContract: (proposal: ProposalInfo) => Promise<void>;
@@ -33,10 +34,7 @@ export function useBuy(
     setBuyResult(null);
 
     try {
-      const response = await ws.send<BuyResponse>({
-        buy: proposal.id,
-        price: String(proposal.askPrice),
-      });
+      const response = await ws.send<BuyResponse>(buildBuyRequest(proposal));
 
       if (response.buy) {
         setBuyResult({
