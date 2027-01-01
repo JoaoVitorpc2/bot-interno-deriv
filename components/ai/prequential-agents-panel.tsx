@@ -26,6 +26,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { ActiveSymbol, DerivAccount, DerivWS, Tick } from '@deriv/core';
+import { isDemoAccountType } from '@deriv/core';
 import type { ClosedPosition } from '@/hooks/use-closed-positions';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { Badge } from '@/components/ui/badge';
@@ -535,7 +536,7 @@ export function PrequentialAgentsPanel({
                     type="button"
                     size="sm"
                     variant={autoExecution.enabled ? 'destructive' : 'default'}
-                    disabled={activeAccount?.account_type !== 'demo'}
+                    disabled={!isDemoAccountType(activeAccount?.account_type)}
                     onClick={() => autoExecution.setEnabled(!autoExecution.enabled)}
                   >
                     {autoExecution.enabled ? 'Pausar DEMO' : 'Ativar DEMO · entrada imediata'}
