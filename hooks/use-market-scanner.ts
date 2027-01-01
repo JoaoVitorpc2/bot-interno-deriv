@@ -26,20 +26,33 @@ interface MarketRuntime {
   adapters: StrategyAdapterDescriptor[];
   ticksSincePersist: number;
   isStreaming: boolean;
+  lastTickKey: string | null;
 }
 
 const HISTORY_COUNT = 240;
 const GENERAL_API_MIN_INTERVAL_MS = 450;
 const PERSIST_EVERY_TICKS = 30;
 const UI_FLUSH_INTERVAL_MS = 250;
-const TICKS_SUBSCRIPTION_BATCH_SIZE = 8;
+const TICKS_SUBSCRIPTION_CONCURRENCY = 4;
 const SYMBOL_PATTERN = /^\w{2,30}$/;
+
+function isContinuousSyntheticSymbol(symbol: ActiveSymbol): boolean {
+  return isContinuousSyntheticMarket(
+    symbol.market,
+    symbol.submarket,
+    symbol.subgroup,
+    symbol.underlying_symbol,
+    symbol.underlying_symbol_type,
+    symbol.underlying_symbol_name
+  );
+}
 
 function isMarketOpenForScanner(symbol: ActiveSymbol): boolean {
   if (symbol.is_trading_suspended === 1) return false;
-  // Derived/synthetic indices are continuously available, including weekends
-  // and public holidays. Do not apply exchange-hours flags used for FX/stocks.
-  if (isContinuousSyntheticMarket(symbol.market, symbol.submarket, symbol.subgroup)) return true;
+  // Recognize continuous synthetic indices from the complete active-symbol
+  // metadata, including the symbol code and display name. Exchange-hours flags
+  // are not authoritative for Volatility 10/25/50/75/100 or other synthetics.
+  if (isContinuousSyntheticSymbol(symbol)) return true;
   return symbol.exchange_is_open === 1;
 }
 
@@ -92,6 +105,7 @@ function rowFromSnapshot(runtime: MarketRuntime, snapshot: PrequentialSnapshot):
     submarket: runtime.symbol.submarket,
     pipSize: runtime.symbol.pip_size,
     exchangeIsOpen: isMarketOpenForScanner(runtime.symbol),
+    isContinuousSynthetic: isContinuousSyntheticSymbol(runtime.symbol),
     quote: snapshot.quote,
     sampleTicks: snapshot.sampleTicks,
     evaluatedTicks: snapshot.evaluatedTicks,
@@ -128,12 +142,6 @@ function getApiErrorCode(error: unknown): string {
   return typeof candidate?.code === 'string' ? candidate.code : '';
 }
 
-function isTicksValidationError(error: unknown): boolean {
-  const code = getApiErrorCode(error);
-  const message = error instanceof Error ? error.message : String(error);
-  return /InputValidationFailed/i.test(code) || /input validation failed\s*:\s*ticks/i.test(message);
-}
-
 function isAlreadySubscribedError(error: unknown): boolean {
   const code = getApiErrorCode(error);
   const message = error instanceof Error ? error.message : String(error);
@@ -158,16 +166,19 @@ interface TickSubscriptionResult {
 }
 
 /**
- * Subscribe to a set of markets using small batches. If one symbol in a batch
- * is closed or invalid, split the batch recursively so one closed FX/stock
- * market cannot cancel the open synthetic-index streams in the same request.
- * A closed/invalid singleton is isolated and reported; connection failures
- * still fail loudly.
+ * Deriv's ticks request takes one symbol per request. Do not send arrays and
+ * recursively split them: that creates avoidable validation failures and can
+ * turn one closed market in a batch into a cascade of retries.
+ *
+ * Each symbol is subscribed independently with bounded concurrency. A
+ * MarketIsClosed/validation/duplicate response is isolated to that symbol;
+ * only an actual socket disconnect aborts the overall setup. The explicit
+ * symbol argument also routes ticks if the API omits tick.symbol.
  */
 async function subscribeMarketsWithFallback(
   ws: DerivWS,
   symbols: string[],
-  handler: (data: Record<string, unknown>) => void
+  handler: (symbol: string, data: Record<string, unknown>) => void
 ): Promise<TickSubscriptionResult> {
   const result: TickSubscriptionResult = {
     subscribedSymbols: new Set<string>(),
@@ -183,55 +194,35 @@ async function subscribeMarketsWithFallback(
     }
   }
 
-  async function subscribeBatch(batch: string[]): Promise<void> {
-    if (batch.length === 0) return;
+  const subscribeOne = async (symbol: string): Promise<void> => {
     try {
-      const payload = batch.length === 1 ? { ticks: batch[0] } : { ticks: batch };
-      // The API schema marks tick.symbol as optional. When a fallback
-      // singleton subscription omits it, inject the known symbol from this
-      // subscription owner so the global scanner can route the tick correctly.
-      const scopedHandler = (data: Record<string, unknown>) => {
-        const tick = data.tick as Record<string, unknown> | undefined;
-        if (tick && typeof tick.symbol !== 'string' && batch.length === 1) {
-          handler({ ...data, tick: { ...tick, symbol: batch[0] } });
-          return;
-        }
-        handler(data);
-      };
-      const subscription = await ws.subscribe(payload, scopedHandler);
+      const subscription = await ws.subscribe({ ticks: symbol }, (data) => handler(symbol, data));
       result.unsubscribe.push(subscription.unsubscribe);
-      for (const symbol of batch) result.subscribedSymbols.add(symbol);
+      result.subscribedSymbols.add(symbol);
     } catch (error) {
-      const validationError = isTicksValidationError(error);
-      const duplicateError = isAlreadySubscribedError(error);
-      const marketClosedError = isMarketClosedError(error);
-      if (!validationError && !duplicateError && !marketClosedError) throw error;
-      if (batch.length === 1) {
-        if (duplicateError) {
-          // A different owner on this same socket already streams this symbol.
-          // The scanner's global message listener still receives that tick.
-          result.alreadyOwnedSymbols.add(batch[0]);
-          return;
-        }
-        result.rejectedSymbols.push({
-          symbol: batch[0],
-          reason: marketClosedError
-            ? `A Deriv informou que ${batch[0]} está fechado neste momento.`
-            : error instanceof Error ? error.message : 'A Deriv rejeitou a assinatura deste símbolo.',
-        });
+      // A symbol-level API error must never tear down the shared WebSocket or
+      // cancel subscriptions that were already established for other markets.
+      if (!ws.isConnected) throw error;
+      if (isAlreadySubscribedError(error)) {
+        result.alreadyOwnedSymbols.add(symbol);
         return;
       }
-      const middle = Math.ceil(batch.length / 2);
-      await subscribeBatch(batch.slice(0, middle));
-      await waitBriefly(100);
-      await subscribeBatch(batch.slice(middle));
+      result.rejectedSymbols.push({
+        symbol,
+        reason: isMarketClosedError(error)
+          ? `A Deriv informou que ${symbol} está fechado neste momento.`
+          : error instanceof Error ? error.message : 'A Deriv rejeitou a assinatura deste símbolo.',
+      });
     }
-  }
+  };
 
   try {
-    for (let index = 0; index < validSymbols.length; index += TICKS_SUBSCRIPTION_BATCH_SIZE) {
-      await subscribeBatch(validSymbols.slice(index, index + TICKS_SUBSCRIPTION_BATCH_SIZE));
-      await waitBriefly(100);
+    for (let index = 0; index < validSymbols.length; index += TICKS_SUBSCRIPTION_CONCURRENCY) {
+      const batch = validSymbols.slice(index, index + TICKS_SUBSCRIPTION_CONCURRENCY);
+      await Promise.all(batch.map(subscribeOne));
+      if (index + TICKS_SUBSCRIPTION_CONCURRENCY < validSymbols.length) {
+        await waitBriefly(75);
+      }
     }
   } catch (error) {
     await Promise.allSettled(result.unsubscribe.map((unsubscribe) => unsubscribe()));
@@ -352,14 +343,18 @@ export function useMarketScanner(
         const preparedRows: MarketScannerRow[] = [];
         const runtimes = await mapWithConcurrency(selected, 6, async (symbol) => {
           if (disposed) throw new Error('Scanner desmontado.');
+          const contractRequest = isMarketOpenForScanner(symbol)
+            ? safePaced(() => ws!.send<ContractsForResponse>({ contracts_for: symbol.underlying_symbol }))
+            : Promise.resolve(null);
+          const historyRequest = safePaced(() => ws!.send<TicksHistoryResponse>({
+            ticks_history: symbol.underlying_symbol,
+            count: HISTORY_COUNT,
+            end: 'latest',
+            style: 'ticks',
+          }));
           const [contractResponse, historyResponse] = await Promise.all([
-            safePaced(() => ws!.send<ContractsForResponse>({ contracts_for: symbol.underlying_symbol })),
-            safePaced(() => ws!.send<TicksHistoryResponse>({
-              ticks_history: symbol.underlying_symbol,
-              count: HISTORY_COUNT,
-              end: 'latest',
-              style: 'ticks',
-            })),
+            contractRequest,
+            historyRequest,
           ]);
           if (disposed) throw new Error('Scanner desmontado.');
 
@@ -382,6 +377,7 @@ export function useMarketScanner(
             adapters: getStrategyAdapters(contractTypes),
             ticksSincePersist: 0,
             isStreaming: false,
+            lastTickKey: null,
           };
           const prices = historyResponse?.history?.prices ?? [];
           // Do not immediately overwrite a successfully restored online model.
@@ -423,20 +419,26 @@ export function useMarketScanner(
           streamWarning: null,
         });
 
-        // Listen to ticks globally; subscription handlers below are intentionally
-        // no-op because the DerivWS global listener receives every frame first.
+        // The same frame can arrive through the global listener and the
+        // symbol-scoped subscription callback. Deduplicate by symbol + tick key.
+        // The scoped callback supplies the symbol when Deriv omits tick.symbol.
         const liveSymbolSet = new Set<string>();
-        const tickHandler = (data: Record<string, unknown>) => {
+        const processTick = (fallbackSymbol: string | null, data: Record<string, unknown>) => {
           const tick = data.tick as
-            | { symbol?: string; quote?: number; pip_size?: number }
+            | { symbol?: string; quote?: number; pip_size?: number; epoch?: number }
             | undefined;
-          if (disposed || !tick?.symbol || typeof tick.quote !== 'number') return;
-          const runtime = engineMap.get(tick.symbol);
+          const symbol = typeof tick?.symbol === 'string' ? tick.symbol : fallbackSymbol;
+          if (disposed || !symbol || !tick || typeof tick.quote !== 'number') return;
+          const runtime = engineMap.get(symbol);
           if (!runtime) return;
+
+          const tickKey = `${tick.epoch ?? 'no-epoch'}:${tick.quote}`;
+          if (runtime.lastTickKey === tickKey) return;
+          runtime.lastTickKey = tickKey;
 
           if (!runtime.isStreaming) {
             runtime.isStreaming = true;
-            liveSymbolSet.add(tick.symbol);
+            liveSymbolSet.add(symbol);
             setState((current) => ({ ...current, liveCount: liveSymbolSet.size }));
           }
           const snapshot = runtime.engine.observe(
@@ -460,6 +462,14 @@ export function useMarketScanner(
           if (uiFlushTimer === null) {
             uiFlushTimer = setTimeout(flushPendingRows, UI_FLUSH_INTERVAL_MS);
           }
+        };
+
+        const tickHandler = (data: Record<string, unknown>) => {
+          const tick = data.tick as { symbol?: string } | undefined;
+          // The chart's legacy/shared feed may omit tick.symbol. In that case
+          // the currently selected chart symbol is the only safe fallback.
+          const fallback = typeof tick?.symbol === 'string' ? tick.symbol : sharedSymbolRef.current;
+          if (fallback) processTick(fallback, data);
         };
 
         removeGlobalTickHandler = ws!.onMessage(tickHandler);
@@ -487,9 +497,13 @@ export function useMarketScanner(
             setState((current) => ({ ...current, status: 'SCANNING', liveCount: 0, streamWarning: null }));
 
             const symbolsForStreaming = activeRuntimes
-              .map((runtime) => runtime.symbol.underlying_symbol)
-              .filter((symbol) => symbol !== sharedSymbolRef.current);
-            const subscriptions = await subscribeMarketsWithFallback(ws!, symbolsForStreaming, () => undefined);
+              .filter((runtime) => isMarketOpenForScanner(runtime.symbol))
+              .map((runtime) => runtime.symbol.underlying_symbol);
+            const subscriptions = await subscribeMarketsWithFallback(
+              ws!,
+              symbolsForStreaming,
+              (symbol, data) => processTick(symbol, data)
+            );
 
             if (disposed || revision !== streamRevision) {
               await Promise.allSettled(subscriptions.unsubscribe.map((unsubscribe) => unsubscribe()));
