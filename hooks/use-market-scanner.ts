@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { onStreamFamilyForgotten } from '@deriv/core';
 import type { ActiveSymbol, ContractsForResponse, DerivWS, TicksHistoryResponse } from '@deriv/core';
 import { PrequentialEngine } from '@/lib/ai/prequential-engine';
