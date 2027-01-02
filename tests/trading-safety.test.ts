@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { isTerminalContractUpdate, parseContractMoney } from '../lib/ai/contract-lifecycle';
+import { findClosedContractResult, isTerminalContractUpdate, parseContractMoney } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -96,6 +96,22 @@ test('contract settlement requires an explicit terminal flag or status', () => {
   assert.equal(isTerminalContractUpdate({ status: 'cancelled' }), true);
   assert.equal(isTerminalContractUpdate({ is_sold: 1 }), true);
   assert.equal(isTerminalContractUpdate({ is_expired: '1' }), true);
+});
+
+test('profit table reconciles the exact closed contract by id', () => {
+  const transactions = [
+    { contract_id: 999, buy_price: 0.35, sell_price: 0.7, sell_time: 1_800_000_000 },
+    { contract_id: 25913094219, buy_price: 0.35, sell_price: 0, sell_time: 1_800_000_030 },
+  ];
+  assert.deepEqual(findClosedContractResult(transactions, 25913094219), {
+    profit: -0.35,
+    sellPrice: 0,
+    sellTime: 1_800_000_030,
+  });
+  assert.equal(findClosedContractResult(transactions, 123), null);
+  assert.equal(findClosedContractResult([
+    { contract_id: 123, buy_price: 0.35, sell_price: null },
+  ], 123), null);
 });
 
 test('contract money parser rejects missing and malformed settlement values', () => {
