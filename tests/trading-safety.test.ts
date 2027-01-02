@@ -6,6 +6,7 @@ import {
   buildProposalRequest,
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
+import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -124,4 +125,66 @@ test('scanner window safely handles empty input and smaller adaptive windows', (
     symbols: ['R_50', 'R_75'],
     nextOffset: 0,
   });
+});
+
+
+test('martingale calculates a payout-aware recovery stake rounded up to cents', () => {
+  const result = calculateMartingaleRecoveryStake({
+    recoveryDebt: 0.63,
+    profitRatio: 0.8,
+    baseStake: 0.35,
+    accountBalance: 100,
+    seriesStakeExposure: 0.35,
+    recoveryStep: 1,
+  });
+  assert.equal(result.stake, 0.79);
+  assert.equal(result.reason, null);
+});
+
+test('martingale blocks recovery beyond the configured step limit', () => {
+  const result = calculateMartingaleRecoveryStake({
+    recoveryDebt: 0.63,
+    profitRatio: 0.8,
+    baseStake: 0.35,
+    accountBalance: 100,
+    seriesStakeExposure: 1.05,
+    recoveryStep: MARTINGALE_MAX_RECOVERY_STEPS + 1,
+  });
+  assert.equal(result.stake, null);
+  assert.match(result.reason ?? '', /etapas de recuperação/);
+});
+
+test('martingale blocks a required stake above account and series exposure caps', () => {
+  const result = calculateMartingaleRecoveryStake({
+    recoveryDebt: 0.63,
+    profitRatio: 0.5,
+    baseStake: 0.35,
+    accountBalance: 100,
+    seriesStakeExposure: 0.35,
+    recoveryStep: 1,
+  });
+  assert.equal(result.stake, null);
+  assert.match(result.reason ?? '', /acima do limite permitido/);
+});
+
+test('martingale blocks invalid payout ratios and exhausted series budgets', () => {
+  const invalidQuote = calculateMartingaleRecoveryStake({
+    recoveryDebt: 0.63,
+    profitRatio: 0,
+    baseStake: 0.35,
+    accountBalance: 100,
+    seriesStakeExposure: 0.35,
+    recoveryStep: 1,
+  });
+  assert.equal(invalidQuote.stake, null);
+
+  const exhausted = calculateMartingaleRecoveryStake({
+    recoveryDebt: 0.63,
+    profitRatio: 0.8,
+    baseStake: 0.35,
+    accountBalance: 100,
+    seriesStakeExposure: 2.4,
+    recoveryStep: 2,
+  });
+  assert.equal(exhausted.stake, null);
 });
