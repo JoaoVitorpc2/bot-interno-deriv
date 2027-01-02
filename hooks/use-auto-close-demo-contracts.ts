@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { isDemoAccountType } from '@deriv/core';
 import type { DerivAccount, DerivWS } from '@deriv/core';
+import type { OpenPosition } from '@/hooks/use-open-positions';
 import {
   buildMarketSellRequest,
   isContractSellable,
@@ -58,7 +59,7 @@ export interface AutoCloseDemoContractsState {
   closedCount: number;
   remainingContractIds: number[];
   settlements: AutoCloseSettlement[];
-  /** DEMO entries stay blocked until the initial portfolio pass has no open positions. */
+  /** DEMO entries stay blocked until the startup portfolio positions are all closed. */
   entryGateOpen: boolean;
 }
 
@@ -76,8 +77,9 @@ export function useAutoCloseDemoContracts(args: {
   ws: DerivWS | null;
   isConnected: boolean;
   account: DerivAccount | null;
+  openPositions: OpenPosition[];
 }): AutoCloseDemoContractsState {
-  const { ws, isConnected, account } = args;
+  const { ws, isConnected, account, openPositions } = args;
   const [state, setState] = useState<AutoCloseDemoContractsState>({
     status: 'IDLE',
     message: 'Aguardando conta DEMO autenticada.',
@@ -87,6 +89,10 @@ export function useAutoCloseDemoContracts(args: {
     entryGateOpen: true,
   });
   const startedRef = useRef<{ ws: DerivWS; accountId: string } | null>(null);
+  const waitingForSellableRef = useRef(new Set<number>());
+  const completedRef = useRef(new Set<number>());
+  const attemptedSaleRef = useRef(new Set<number>());
+  const inFlightSaleRef = useRef(new Set<number>());
 
   useEffect(() => {
     if (!account || !isDemoAccountType(account.account_type)) {
@@ -118,6 +124,10 @@ export function useAutoCloseDemoContracts(args: {
     startedRef.current = { ws, accountId };
 
     let active = true;
+    waitingForSellableRef.current.clear();
+    completedRef.current.clear();
+    attemptedSaleRef.current.clear();
+    inFlightSaleRef.current.clear();
     setState({
       status: 'CHECKING',
       message: 'Consultando o portfólio DEMO e encerrando os contratos que permitem venda imediata.',
@@ -148,6 +158,7 @@ export function useAutoCloseDemoContracts(args: {
 
         for (const contractId of contractIds) {
           if (!active) return;
+          let saleRequestSent = false;
 
           try {
             // Re-read the exact contract immediately before attempting a sale.
@@ -158,6 +169,7 @@ export function useAutoCloseDemoContracts(args: {
             if (!active) return;
             const contract = detailReply.proposal_open_contract;
             if (!contract || normalizeContractId(contract.contract_id ?? 0) !== contractId) {
+              waitingForSellableRef.current.add(contractId);
               remainingContractIds.push(contractId);
               continue;
             }
@@ -176,14 +188,18 @@ export function useAutoCloseDemoContracts(args: {
                 });
               }
               closedCount += 1;
+              completedRef.current.add(contractId);
               continue;
             }
 
             if (!isContractSellable(contract)) {
+              waitingForSellableRef.current.add(contractId);
               remainingContractIds.push(contractId);
               continue;
             }
 
+            saleRequestSent = true;
+            attemptedSaleRef.current.add(contractId);
             const sellReply = await ws.send<SellReply>(buildMarketSellRequest(contractId));
             if (!active) return;
             const sale = sellReply.sell;
@@ -193,6 +209,8 @@ export function useAutoCloseDemoContracts(args: {
             }
 
             closedCount += 1;
+            completedRef.current.add(contractId);
+            waitingForSellableRef.current.delete(contractId);
             const soldFor = parseContractMoney(sale.sold_for);
             const buyPrice = parseContractMoney(contract.buy_price) ??
               parseContractMoney(contracts.find((item) =>
@@ -207,8 +225,10 @@ export function useAutoCloseDemoContracts(args: {
               });
             }
           } catch {
-            // A rejected or ambiguous sale is never retried automatically.
-            // Leave it visible and keep the new-entry gate closed.
+            // A rejected or ambiguous sale is never repeated automatically.
+            // A failed status read can be retried when the live stream updates.
+            if (saleRequestSent) attemptedSaleRef.current.add(contractId);
+            else waitingForSellableRef.current.add(contractId);
             remainingContractIds.push(contractId);
           }
         }
@@ -251,6 +271,109 @@ export function useAutoCloseDemoContracts(args: {
       }
     };
   }, [ws, isConnected, account?.account_id, account?.account_type]);
+
+  // If Deriv initially marks a position as not sellable, keep watching the
+  // existing all-open-contract stream. Sell it as soon as the API flips the
+  // explicit flag; or release the lock when the stream confirms natural expiry.
+  useEffect(() => {
+    if (
+      !ws ||
+      !isConnected ||
+      !account ||
+      !isDemoAccountType(account.account_type) ||
+      state.status !== 'PARTIAL'
+    ) return;
+
+    for (const position of openPositions) {
+      const contractId = normalizeContractId(position.contract_id);
+      if (
+        contractId === null ||
+        !waitingForSellableRef.current.has(contractId) ||
+        completedRef.current.has(contractId)
+      ) continue;
+
+      if (isTerminalContractUpdate(position)) {
+        completedRef.current.add(contractId);
+        waitingForSellableRef.current.delete(contractId);
+        const profit = parseContractMoney(position.profit);
+        const sellPrice = parseContractMoney(position.sell_price);
+        setState((current) => {
+          const remainingContractIds = current.remainingContractIds.filter((id) => id !== contractId);
+          const nextSettlements = profit !== null && sellPrice !== null
+            ? [...current.settlements, {
+                contractId,
+                profit,
+                sellPrice,
+                sellTime: Number.isFinite(position.sell_time)
+                  ? position.sell_time as number
+                  : Math.floor(Date.now() / 1000),
+              }]
+            : current.settlements;
+          const allClosed = remainingContractIds.length === 0;
+          return {
+            ...current,
+            status: allClosed ? 'DONE' : 'PARTIAL',
+            message: allClosed
+              ? 'Todos os contratos da conferência inicial foram encerrados ou liquidados pela Deriv. Executor liberado.'
+              : current.message,
+            closedCount: current.closedCount + 1,
+            remainingContractIds,
+            settlements: nextSettlements,
+            entryGateOpen: allClosed,
+          };
+        });
+        continue;
+      }
+
+      if (
+        !isContractSellable(position) ||
+        attemptedSaleRef.current.has(contractId) ||
+        inFlightSaleRef.current.has(contractId)
+      ) continue;
+
+      inFlightSaleRef.current.add(contractId);
+      attemptedSaleRef.current.add(contractId);
+      void ws.send<SellReply>(buildMarketSellRequest(contractId))
+        .then((reply) => {
+          const sale = reply.sell;
+          if (!sale || Number(sale.contract_id) !== contractId) return;
+          completedRef.current.add(contractId);
+          waitingForSellableRef.current.delete(contractId);
+          const soldFor = parseContractMoney(sale.sold_for);
+          const buyPrice = parseContractMoney(position.buy_price);
+          setState((current) => {
+            const remainingContractIds = current.remainingContractIds.filter((id) => id !== contractId);
+            const allClosed = remainingContractIds.length === 0;
+            const nextSettlements = soldFor !== null && buyPrice !== null
+              ? [...current.settlements, {
+                  contractId,
+                  profit: Number((soldFor - buyPrice).toFixed(8)),
+                  sellPrice: soldFor,
+                  sellTime: Math.floor(Date.now() / 1000),
+                }]
+              : current.settlements;
+            return {
+              ...current,
+              status: allClosed ? 'DONE' : 'PARTIAL',
+              message: allClosed
+                ? 'Todos os contratos da conferência inicial foram encerrados. Executor liberado.'
+                : current.message,
+              closedCount: current.closedCount + 1,
+              remainingContractIds,
+              settlements: nextSettlements,
+              entryGateOpen: allClosed,
+            };
+          });
+        })
+        .catch(() => {
+          // Keep this contract blocked. The API may have received the sell even
+          // if its acknowledgement was lost, so never send a blind duplicate.
+        })
+        .finally(() => {
+          inFlightSaleRef.current.delete(contractId);
+        });
+    }
+  }, [ws, isConnected, account, openPositions, state.status]);
 
   return state;
 }
