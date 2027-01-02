@@ -14,7 +14,7 @@ import { openPositionProfit } from '@/lib/position-amounts';
 interface OpenPositionCardProps {
   pos: OpenPosition;
   isSelling: boolean;
-  onSell: (contractId: number, bidPrice: string) => Promise<void>;
+  onSell: (contractId: number, bidPrice: string, isValidToSell: boolean) => Promise<void>;
   contractTypeLabels: Record<string, string>;
 }
 
@@ -159,7 +159,7 @@ export function OpenPositionCard({
         variant="outline"
         className="w-full rounded-full"
         disabled={isSelling || pos.is_valid_to_sell !== 1}
-        onClick={() => onSell(pos.contract_id, pos.bid_price)}
+        onClick={() => onSell(pos.contract_id, pos.bid_price, pos.is_valid_to_sell === 1)}
       >
         {isSelling ? localize('Selling...') : localize('Sell')}
       </Button>
