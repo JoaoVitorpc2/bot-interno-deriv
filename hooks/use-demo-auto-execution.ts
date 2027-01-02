@@ -87,6 +87,7 @@ export interface DemoAutoExecutionState {
   recoveryStep: number;
   setEnabled: (enabled: boolean) => void;
   setMartingaleEnabled: (enabled: boolean) => void;
+  recordExternalSettlement: (contractId: number, profit: number, sellTime?: number, sellPrice?: number) => void;
 }
 
 const SUPPORTED_AUTOMATIC_TYPES = new Set([
@@ -228,8 +229,10 @@ export function useDemoAutoExecution(args: {
   decision: MarketCoordinatorDecision;
   journal: DailyTradingJournalResult;
   openPositions: OpenPosition[];
+  /** False until startup has reconciled and liquidated every sellable DEMO position. */
+  entryGateOpen?: boolean;
 }): DemoAutoExecutionState {
-  const { ws, isConnected, account, decision, journal, openPositions } = args;
+  const { ws, isConnected, account, decision, journal, openPositions, entryGateOpen = true } = args;
   const [enabled, setEnabledState] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<DemoAutoExecutionState['status']>('OFF');
@@ -792,6 +795,11 @@ export function useDemoAutoExecution(args: {
       setMessage('Aguardando conexão autenticada e conta DEMO.');
       return;
     }
+    if (!entryGateOpen) {
+      setStatus('BLOCKED');
+      setMessage('Conferindo e encerrando os contratos já abertos da conta DEMO antes de liberar novas entradas.');
+      return;
+    }
     const openBotOperation = operationsRef.current.find((operation) => operation.status === 'OPEN');
     if (openBotOperation) {
       setStatus('READY');
@@ -1122,6 +1130,7 @@ export function useDemoAutoExecution(args: {
     openPositions,
     operations,
     persistState,
+    entryGateOpen,
   ]);
 
   return {
@@ -1136,5 +1145,6 @@ export function useDemoAutoExecution(args: {
     recoveryStep,
     setEnabled,
     setMartingaleEnabled,
+    recordExternalSettlement: settleOperation,
   };
 }
