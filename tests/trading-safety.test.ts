@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { findClosedContractResult, isTerminalContractUpdate, parseContractMoney } from '../lib/ai/contract-lifecycle';
+import { findClosedContractResult, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -119,6 +119,47 @@ test('profit table reconciles the exact closed contract by id', () => {
   assert.equal(findClosedContractResult([
     { contract_id: 123, buy_price: 0.35, sell_price: null },
   ], 123), null);
+});
+
+test('profit-table reconciliation paginates past the first 500 closed contracts', () => {
+  assert.equal(PROFIT_TABLE_PAGE_SIZE, 500);
+  assert.equal(nextProfitTableOffset(0, 500), 500);
+  assert.equal(nextProfitTableOffset(500, 500), 1000);
+  assert.equal(nextProfitTableOffset(1000, 499), null);
+  assert.equal(nextProfitTableOffset(0, 0), null);
+  assert.equal(nextProfitTableOffset(-1, 500), null);
+  assert.equal(nextProfitTableOffset(0, 500, 0), null);
+
+  // The contract being reconciled may be on a later page of the closed history.
+  const pages = [
+    Array.from({ length: PROFIT_TABLE_PAGE_SIZE }, (_, index) => ({
+      contract_id: 30_000_000_000 + index,
+      buy_price: 0.35,
+      sell_price: 0,
+      sell_time: 1_800_000_000,
+    })),
+    [{
+      contract_id: 25913094219,
+      buy_price: 0.35,
+      sell_price: 0,
+      sell_time: 1_800_000_030,
+    }],
+  ];
+  let offset = 0;
+  let result = null as ReturnType<typeof findClosedContractResult>;
+  for (const page of pages) {
+    result = findClosedContractResult(page, 25913094219);
+    if (result) break;
+    const nextOffset = nextProfitTableOffset(offset, page.length);
+    if (nextOffset === null) break;
+    offset = nextOffset;
+  }
+  assert.equal(offset, 500);
+  assert.deepEqual(result, {
+    profit: -0.35,
+    sellPrice: 0,
+    sellTime: 1_800_000_030,
+  });
 });
 
 test('contract money parser rejects missing and malformed settlement values', () => {
