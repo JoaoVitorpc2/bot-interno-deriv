@@ -6,6 +6,44 @@ export interface ContractLifecycleUpdate {
   profit?: string | number | null;
   sell_price?: string | number | null;
   sell_time?: number | null;
+  date_expiry?: number | null;
+  expiry_time?: number | null;
+}
+
+export interface ClosedContractSummary {
+  contract_id?: number | null;
+  buy_price?: number | null;
+  sell_price?: number | null;
+  sell_time?: number | null;
+}
+
+export interface SettledContractResult {
+  profit: number;
+  sellPrice: number;
+  sellTime: number | undefined;
+}
+
+/**
+ * profit_table is the New API's closed-contract history. Match by contract ID
+ * and use Deriv's documented sell_price - buy_price calculation.
+ */
+export function findClosedContractResult(
+  transactions: ClosedContractSummary[],
+  contractId: number
+): SettledContractResult | null {
+  const row = transactions.find((transaction) => transaction.contract_id === contractId);
+  if (!row ||
+    typeof row.buy_price !== 'number' || !Number.isFinite(row.buy_price) ||
+    typeof row.sell_price !== 'number' || !Number.isFinite(row.sell_price)
+  ) return null;
+
+  return {
+    profit: Number((row.sell_price - row.buy_price).toFixed(8)),
+    sellPrice: row.sell_price,
+    sellTime: typeof row.sell_time === 'number' && Number.isFinite(row.sell_time)
+      ? row.sell_time
+      : undefined,
+  };
 }
 
 const TERMINAL_CONTRACT_STATUSES = new Set([
