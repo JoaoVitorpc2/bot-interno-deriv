@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
+import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -105,6 +105,16 @@ test('DEMO executor continues only when remaining positions are confirmed non-se
     canContinueDemoEntriesWithOpenContracts([0], [0]),
     false
   );
+});
+
+test('only explicit Deriv not-sellable flags permit DEMO entries to continue', () => {
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open', is_valid_to_sell: 0 }), true);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open', is_valid_to_sell: '0' }), true);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open', is_valid_to_sell: false }), true);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open' }), false);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open', is_valid_to_sell: null }), false);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'open', is_valid_to_sell: 1 }), false);
+  assert.equal(isContractExplicitlyNotSellable({ status: 'sold', is_valid_to_sell: 0 }), false);
 });
 
 test('automatic liquidation sells only contracts Deriv marks as sellable', () => {
