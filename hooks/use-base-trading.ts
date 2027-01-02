@@ -5,7 +5,8 @@ import { toast } from 'sonner';
 import { useActiveSymbols, useTicks } from '@deriv/core';
 import type { DerivWS, ActiveSymbol, Tick, DurationLimits, ContractInfo } from '@deriv/core';
 import { useAppTranslations } from '@/components/custom/i18n-provider';
-import { useOpenPositions, type OpenPosition } from './use-open-positions';
+import { useOpenPositions, type OpenPosition, type ContractMonitoringHealth } from './use-open-positions';
+import { isTerminalContractUpdate } from '@/lib/ai/contract-lifecycle';
 import { useClosedPositions, type ClosedPosition } from './use-closed-positions';
 import { useSellContract } from './use-sell-contract';
 
@@ -40,6 +41,7 @@ export interface UseBaseTradingReturn {
   durationLimits: DurationLimits;
   defaultStake: number;
   openPositions: OpenPosition[];
+  contractMonitoring: ContractMonitoringHealth;
   closedPositions: ClosedPosition[];
   refreshClosedPositions: (force?: boolean) => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
@@ -124,7 +126,7 @@ export function useBaseTrading({
     });
   }, [ws, isConnected, localize]);
 
-  const { positions: openPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
+  const { positions: openPositions, monitoring: contractMonitoring } = useOpenPositions(ws, isConnected, isAuthenticated);
 
   const { positions: closedPositions, refresh: refreshClosedPositions } = useClosedPositions(
     ws,
@@ -181,6 +183,7 @@ export function useBaseTrading({
     durationLimits,
     defaultStake,
     openPositions,
+    contractMonitoring,
     closedPositions,
     refreshClosedPositions,
     sellContract,
