@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +37,7 @@ import { usePrequentialAi } from '@/hooks/use-prequential-ai';
 import { useMarketScanner } from '@/hooks/use-market-scanner';
 import { useDailyTradingJournal } from '@/hooks/use-daily-trading-journal';
 import { useDemoAutoExecution } from '@/hooks/use-demo-auto-execution';
+import { useAutoCloseDemoContracts } from '@/hooks/use-auto-close-demo-contracts';
 import { evaluateCapitalProgression } from '@/lib/ai/capital-progression-agent';
 import { coordinateMarkets } from '@/lib/ai/market-coordinator';
 import type { ContractFamily, MarketCoordinatorDecision, MarketScannerRow } from '@/lib/ai/market-coordinator';
@@ -276,6 +277,11 @@ export function PrequentialAgentsPanel({
     }
     return coordinateMarkets(scanner.markets, coordinatorFeedback);
   }, [scanner.status, scanner.markets, scanner.watchedCount, scanner.error, coordinatorFeedback]);
+  const autoClose = useAutoCloseDemoContracts({
+    ws,
+    isConnected,
+    account: activeAccount,
+  });
   const autoExecution = useDemoAutoExecution({
     ws,
     isConnected,
@@ -283,7 +289,26 @@ export function PrequentialAgentsPanel({
     decision,
     journal,
     openPositions,
+    entryGateOpen: autoClose.entryGateOpen,
   });
+  const appliedStartupSettlementsRef = useRef(new Set<number>());
+  useEffect(() => {
+    for (const settlement of autoClose.settlements) {
+      if (appliedStartupSettlementsRef.current.has(settlement.contractId)) continue;
+      appliedStartupSettlementsRef.current.add(settlement.contractId);
+      autoExecution.recordExternalSettlement(
+        settlement.contractId,
+        settlement.profit,
+        settlement.sellTime,
+        settlement.sellPrice
+      );
+    }
+  }, [autoClose.settlements, autoExecution.recordExternalSettlement]);
+
+  useEffect(() => {
+    if (autoClose.status !== 'DONE') return;
+    void Promise.all([refreshClosedPositions(), journal.refresh()]);
+  }, [autoClose.status, refreshClosedPositions, journal.refresh]);
   const balance = Number.parseFloat(activeAccount?.balance ?? '0');
   const currency = activeAccount?.currency ?? 'USD';
   const capitalHistory = useMemo(() => journal.learningTrades
@@ -414,6 +439,28 @@ export function PrequentialAgentsPanel({
             </div>
           </div>
         </div>
+
+        {isDemoAccountType(activeAccount?.account_type) && (
+          <div className="border-b border-border/70 px-3 py-3 sm:px-5">
+            <div className={`rounded-xl border p-3 ${autoClose.status === 'PARTIAL' || autoClose.status === 'ERROR' ? 'border-amber-500/30 bg-amber-500/5' : 'border-emerald-500/25 bg-emerald-500/5'}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-semibold">Encerramento automático da conta DEMO</p>
+                <Badge variant={autoClose.status === 'DONE' ? 'default' : autoClose.status === 'PARTIAL' || autoClose.status === 'ERROR' ? 'destructive' : 'outline'}>
+                  {autoClose.status === 'CHECKING' ? 'Conferindo contratos' : autoClose.status === 'DONE' ? 'Concluído' : autoClose.status === 'PARTIAL' ? 'Parcial' : autoClose.status === 'ERROR' ? 'Falha' : 'Aguardando'}
+                </Badge>
+              </div>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">{autoClose.message}</p>
+              {autoClose.remainingContractIds.length > 0 && (
+                <p className="mt-1 break-words text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Ainda abertos: {autoClose.remainingContractIds.join(', ')}
+                </p>
+              )}
+              <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
+                A venda antecipada usa o preço de mercado atual e pode realizar lucro ou prejuízo. Contas reais não são afetadas.
+              </p>
+            </div>
+          </div>
+        )}
 
         <div className="border-b border-border/70 bg-muted/30 px-3 py-2 sm:px-5">
           <div className="grid grid-cols-3 gap-1 sm:grid-cols-6">
