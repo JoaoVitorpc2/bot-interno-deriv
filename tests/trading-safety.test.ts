@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { buildMarketSellRequest, findClosedContractResult, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
+import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -85,6 +85,26 @@ test('automatic execution account gate accepts normalized DEMO labels only', () 
   assert.equal(isDemoAccountType('virtual'), false);
   assert.equal(isDemoAccountType(undefined), false);
   assert.equal(isDemoAccountType(null), false);
+});
+
+test('DEMO executor continues only when remaining positions are confirmed non-sellable', () => {
+  assert.equal(canContinueDemoEntriesWithOpenContracts([], []), true);
+  assert.equal(
+    canContinueDemoEntriesWithOpenContracts([25910815999, 25911020039], [25910815999, 25911020039]),
+    true
+  );
+  assert.equal(
+    canContinueDemoEntriesWithOpenContracts([25910815999, 25911020039], [25910815999]),
+    false
+  );
+  assert.equal(
+    canContinueDemoEntriesWithOpenContracts([25910815999], []),
+    false
+  );
+  assert.equal(
+    canContinueDemoEntriesWithOpenContracts([0], [0]),
+    false
+  );
 });
 
 test('automatic liquidation sells only contracts Deriv marks as sellable', () => {
