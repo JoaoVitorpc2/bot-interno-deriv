@@ -281,6 +281,7 @@ export function PrequentialAgentsPanel({
     ws,
     isConnected,
     account: activeAccount,
+    openPositions,
   });
   const autoExecution = useDemoAutoExecution({
     ws,
