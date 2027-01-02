@@ -204,6 +204,7 @@ export function useAutoCloseDemoContracts(args: {
             if (!active) return;
             const sale = sellReply.sell;
             if (!sale || Number(sale.contract_id) !== contractId) {
+              waitingForSellableRef.current.add(contractId);
               remainingContractIds.push(contractId);
               continue;
             }
@@ -227,8 +228,8 @@ export function useAutoCloseDemoContracts(args: {
           } catch {
             // A rejected or ambiguous sale is never repeated automatically.
             // A failed status read can be retried when the live stream updates.
+            waitingForSellableRef.current.add(contractId);
             if (saleRequestSent) attemptedSaleRef.current.add(contractId);
-            else waitingForSellableRef.current.add(contractId);
             remainingContractIds.push(contractId);
           }
         }
