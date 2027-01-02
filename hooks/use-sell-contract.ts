@@ -3,6 +3,7 @@
 import { useState, useCallback } from 'react';
 import type { DerivWS } from '@deriv/core';
 import { useAppTranslations } from '@/components/custom/i18n-provider';
+import { parseSellPrice } from '../lib/open-contract-lifecycle.mjs';
 
 interface SellResponse {
   sell: {
@@ -15,7 +16,11 @@ interface SellResponse {
 }
 
 export interface UseSellContractReturn {
-  sellContract: (contractId: number, bidPrice: string) => Promise<void>;
+  sellContract: (
+    contractId: number,
+    bidPrice: string,
+    isValidToSell: boolean
+  ) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
   clearSellError: () => void;
@@ -32,19 +37,33 @@ export function useSellContract(
   const clearSellError = useCallback(() => setSellError(null), []);
 
   const sellContract = useCallback(
-    async (contractId: number, bidPrice: string) => {
+    async (contractId: number, bidPrice: string, isValidToSell: boolean) => {
       if (!ws || !isConnected) return;
+
+      // Deriv requires the contract's current is_valid_to_sell flag for early sale.
+      if (!isValidToSell) {
+        setSellError(localize('This contract cannot currently be sold'));
+        return;
+      }
+
+      if (!Number.isSafeInteger(contractId) || contractId <= 0) {
+        setSellError(localize('Invalid contract ID'));
+        return;
+      }
+
+      const minimumSellPrice = parseSellPrice(bidPrice);
+      if (minimumSellPrice === null) {
+        setSellError(localize('Invalid sell price'));
+        return;
+      }
 
       setSellingId(contractId);
       setSellError(null);
 
       try {
-        await ws.send<SellResponse>({
-          sell: contractId,
-          price: bidPrice,
-        });
+        // New API bid_price is a string; sell.price must be a JSON number.
+        await ws.send<SellResponse>({ sell: contractId, price: minimumSellPrice });
       } catch (err) {
-        // Prefer API/Error message; localise only the app-authored fallback.
         setSellError(err instanceof Error ? err.message : localize('Sell failed'));
       } finally {
         setSellingId(null);
