@@ -369,6 +369,9 @@ export function useDemoAutoExecution(args: {
     const saved = readPersistedState(storageKey);
     const restored = saved?.dayKey === localDayRef.current ? saved : {
       ...defaultPersistedState(),
+      // Preserve an ambiguous buy lock even across day rollover; it must be
+      // reconciled manually rather than silently cleared at midnight.
+      pendingBuy: saved?.pendingBuy ?? false,
       operations: saved?.operations ?? [],
       martingaleEnabled: saved?.martingaleEnabled ?? false,
       recoveryDebt: saved?.recoveryDebt ?? 0,
@@ -430,6 +433,42 @@ export function useDemoAutoExecution(args: {
   }, [account]);
 
   useEffect(() => {
+    // Migrate the one previously persisted bot purchase into the operations
+    // list if it was still open when this feature version was installed.
+    if (lastPurchase && !operationsRef.current.some((item) => item.contractId === lastPurchase.contractId)) {
+      const legacyOpen = openPositions.find((position) =>
+        position.contract_id === lastPurchase.contractId &&
+        !position.is_sold && !position.is_expired && position.status === 'open'
+      );
+      if (legacyOpen) {
+        const migrated: BotOperation = {
+          contractId: legacyOpen.contract_id,
+          symbol: legacyOpen.underlying_symbol,
+          contractType: legacyOpen.contract_type,
+          stake: Number(legacyOpen.buy_price),
+          currency: legacyOpen.currency,
+          purchaseTime: legacyOpen.date_start || lastPurchase.at,
+          status: 'OPEN',
+          profit: null,
+          sellPrice: null,
+          sellTime: null,
+          martingaleEnabledAtEntry: false,
+          martingaleStep: 0,
+          recoveryDebtBefore: 0,
+          targetProfit: 0,
+        };
+        const nextOperations = [migrated, ...operationsRef.current].slice(0, 250);
+        operationsRef.current = nextOperations;
+        setOperations(nextOperations);
+        if (!persistState({ operations: nextOperations })) {
+          enabledRef.current = false;
+          setEnabledState(false);
+          setStatus('BLOCKED');
+          setMessage('Não foi possível salvar a operação DEMO que já estava aberta antes desta atualização. Novas compras bloqueadas.');
+        }
+      }
+    }
+
     for (const position of openPositions) {
       const isClosed = !!position.is_sold || !!position.is_expired ||
         ['sold', 'won', 'lost', 'cancelled'].includes(position.status);
@@ -452,7 +491,7 @@ export function useDemoAutoExecution(args: {
         );
       }
     }
-  }, [openPositions, settleOperation]);
+  }, [openPositions, lastPurchase, persistState, settleOperation]);
 
   useEffect(() => {
     for (const trade of journal.learningTrades) {
