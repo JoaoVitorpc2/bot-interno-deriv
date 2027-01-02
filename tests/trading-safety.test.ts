@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { findClosedContractResult, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
+import { buildMarketSellRequest, findClosedContractResult, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -85,6 +85,20 @@ test('automatic execution account gate accepts normalized DEMO labels only', () 
   assert.equal(isDemoAccountType('virtual'), false);
   assert.equal(isDemoAccountType(undefined), false);
   assert.equal(isDemoAccountType(null), false);
+});
+
+test('automatic liquidation sells only contracts Deriv marks as sellable', () => {
+  assert.equal(isContractSellable({ status: 'open', is_valid_to_sell: 1 }), true);
+  assert.equal(isContractSellable({ status: 'open', is_valid_to_sell: '1' }), true);
+  assert.equal(isContractSellable({ status: 'open', is_valid_to_sell: true }), true);
+  assert.equal(isContractSellable({ status: 'open', is_valid_to_sell: 0 }), false);
+  assert.equal(isContractSellable({ status: 'open', is_valid_to_sell: false }), false);
+  assert.equal(isContractSellable({ status: 'won', is_valid_to_sell: 1, is_sold: 1 }), false);
+  assert.deepEqual(buildMarketSellRequest(25913094219), {
+    sell: 25913094219,
+    price: 0,
+  });
+  assert.throws(() => buildMarketSellRequest(0), /positive contract_id/);
 });
 
 test('contract settlement requires an explicit terminal flag or status', () => {
