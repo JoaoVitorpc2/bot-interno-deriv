@@ -37,7 +37,7 @@ export type PositionFilter = 'open' | 'closed' | 'all';
 interface PositionsTableProps {
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
-  onSell: (contractId: number, bidPrice: string) => Promise<void>;
+  onSell: (contractId: number, bidPrice: string, isValidToSell: boolean) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
   onClearSellError: () => void;
@@ -212,7 +212,7 @@ function OpenPositionRow({
 }: {
   pos: OpenPosition;
   isSelling: boolean;
-  onSell: (contractId: number, bidPrice: string) => Promise<void>;
+  onSell: (contractId: number, bidPrice: string, isValidToSell: boolean) => Promise<void>;
   contractTypeLabels: Record<string, string>;
 }) {
   const { localize, locale } = useAppTranslations();
@@ -236,7 +236,7 @@ function OpenPositionRow({
           size="sm"
           variant="outline"
           disabled={isSelling || pos.is_valid_to_sell !== 1}
-          onClick={() => onSell(pos.contract_id, pos.bid_price)}
+          onClick={() => onSell(pos.contract_id, pos.bid_price, pos.is_valid_to_sell === 1)}
         >
           {isSelling ? localize('Selling...') : localize('Sell')}
         </Button>
