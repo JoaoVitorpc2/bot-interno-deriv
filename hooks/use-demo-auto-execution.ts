@@ -9,6 +9,8 @@ import { isDurationOfferError, resolveContractDuration } from '@/lib/ai/contract
 import type { ContractsForResponse } from '@deriv/core';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
+import { isTerminalContractUpdate, parseContractMoney } from '@/lib/ai/contract-lifecycle';
+import type { ContractLifecycleUpdate } from '@/lib/ai/contract-lifecycle';
 
 interface ProposalReply {
   proposal?: {
@@ -25,6 +27,11 @@ interface BuyReply {
     buy_price: number;
     purchase_time: number;
   };
+}
+
+interface ProposalOpenContractReply {
+  proposal_open_contract?: ContractLifecycleUpdate;
+  subscription?: { id?: string };
 }
 
 export interface BotOperation {
@@ -245,6 +252,11 @@ export function useDemoAutoExecution(args: {
   const previousAccountIdRef = useRef<string | null>(account?.account_id ?? null);
 
   const storageKey = account?.account_id ? executionStorageKey(account.account_id) : null;
+  const openOperationIdsKey = operations
+    .filter((operation) => operation.status === 'OPEN')
+    .map((operation) => operation.contractId)
+    .sort((left, right) => left - right)
+    .join(',');
 
   const persistState = useCallback((overrides: Partial<PersistedExecutionState> = {}) => {
     if (!storageKey) return false;
@@ -479,26 +491,21 @@ export function useDemoAutoExecution(args: {
     }
 
     for (const position of openPositions) {
-      const isClosed = !!position.is_sold || !!position.is_expired ||
-        ['sold', 'won', 'lost', 'cancelled'].includes(position.status);
-      if (!isClosed) continue;
-      const profit = typeof position.profit === 'string' && position.profit.trim() !== ''
-        ? Number(position.profit)
-        : Number.NaN;
-      if (Number.isFinite(profit)) {
-        const observedSellTime = Number.isFinite(position.sell_time)
-          ? position.sell_time as number
-          : undefined;
-        const sellPrice = typeof position.sell_price === 'string' && position.sell_price.trim() !== ''
-          ? Number(position.sell_price)
-          : Number(position.buy_price) + profit;
-        settleOperation(
-          position.contract_id,
-          profit,
-          observedSellTime,
-          Number.isFinite(sellPrice) ? sellPrice : undefined
-        );
-      }
+      if (!isTerminalContractUpdate(position)) continue;
+      const profit = parseContractMoney(position.profit);
+      if (profit === null) continue;
+      const observedSellTime = Number.isFinite(position.sell_time)
+        ? position.sell_time as number
+        : undefined;
+      const reportedSellPrice = parseContractMoney(position.sell_price);
+      const buyPrice = parseContractMoney(position.buy_price);
+      const sellPrice = reportedSellPrice ?? (buyPrice === null ? null : buyPrice + profit);
+      settleOperation(
+        position.contract_id,
+        profit,
+        observedSellTime,
+        sellPrice ?? undefined
+      );
     }
   }, [openPositions, lastPurchase, persistState, settleOperation]);
 
@@ -509,6 +516,152 @@ export function useDemoAutoExecution(args: {
       }
     }
   }, [journal.learningTrades, settleOperation]);
+
+  // Follow every bot-owned open contract by its own contract_id. The account-wide
+  // positions hook is useful for the UI, but this dedicated stream is the source
+  // that releases the executor lock and is restored after every authenticated
+  // socket replacement. A failed monitor read is retried; a buy is never retried.
+  useEffect(() => {
+    if (
+      !ws ||
+      !isConnected ||
+      !account?.account_id ||
+      !isDemoAccountType(account.account_type) ||
+      !storageKey ||
+      hydratedStorageKeyRef.current !== storageKey ||
+      !persistenceReadyRef.current
+    ) return;
+
+    const contractIds = Array.from(new Set(
+      operationsRef.current
+        .filter((operation) => operation.status === 'OPEN')
+        .map((operation) => operation.contractId)
+        .filter((contractId) => Number.isSafeInteger(contractId) && contractId > 0)
+    ));
+    if (contractIds.length === 0) return;
+
+    let active = true;
+    const knownContractIds = new Set(contractIds);
+    const subscriptions = new Map<number, string>();
+    const inFlight = new Set<number>();
+    const retryAttempts = new Map<number, number>();
+    const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    const settled = new Set<number>();
+
+    const forgetSubscription = (contractId: number) => {
+      const subscriptionId = subscriptions.get(contractId);
+      if (!subscriptionId) return;
+      subscriptions.delete(contractId);
+      if (ws.isConnected) {
+        void ws.send({ forget: subscriptionId }).catch(() => {});
+      }
+    };
+
+    const scheduleRetry = (contractId: number) => {
+      if (!active || settled.has(contractId) || retryTimers.has(contractId)) return;
+      const attempt = retryAttempts.get(contractId) ?? 0;
+      const delay = Math.min(1_000 * (2 ** Math.min(attempt, 5)), 30_000);
+      retryAttempts.set(contractId, attempt + 1);
+      const timer = setTimeout(() => {
+        retryTimers.delete(contractId);
+        void requestContract(contractId);
+      }, delay);
+      retryTimers.set(contractId, timer);
+    };
+
+    const handleContractUpdate = (update: ContractLifecycleUpdate, fallbackId?: number) => {
+      const contractId = Number(update.contract_id ?? fallbackId);
+      if (!knownContractIds.has(contractId) || settled.has(contractId)) return;
+      if (!isTerminalContractUpdate(update)) return;
+
+      const profit = parseContractMoney(update.profit);
+      if (profit === null) {
+        // A terminal marker without a usable P&L is not enough to change the
+        // Martingale debt or allow another buy. Re-read this contract safely.
+        forgetSubscription(contractId);
+        scheduleRetry(contractId);
+        return;
+      }
+
+      settled.add(contractId);
+      const sellTime = typeof update.sell_time === 'number' && Number.isFinite(update.sell_time)
+        ? update.sell_time
+        : undefined;
+      const sellPrice = parseContractMoney(update.sell_price) ?? undefined;
+      settleOperation(contractId, profit, sellTime, sellPrice);
+      forgetSubscription(contractId);
+    };
+
+    const unsubscribeListener = ws.onMessage((data) => {
+      if (data.msg_type !== 'proposal_open_contract') return;
+      const update = data.proposal_open_contract as ContractLifecycleUpdate | undefined;
+      if (!update) return;
+      handleContractUpdate(update);
+    });
+
+    const requestContract = async (contractId: number) => {
+      if (!active || settled.has(contractId) || inFlight.has(contractId) || subscriptions.has(contractId)) return;
+      inFlight.add(contractId);
+      try {
+        const reply = await ws.send<ProposalOpenContractReply>({
+          proposal_open_contract: 1,
+          contract_id: contractId,
+          subscribe: 1,
+        });
+        if (!active) {
+          const lateSubscriptionId = reply.subscription?.id;
+          if (lateSubscriptionId && ws.isConnected) {
+            void ws.send({ forget: lateSubscriptionId }).catch(() => {});
+          }
+          return;
+        }
+
+        const subscriptionId = reply.subscription?.id;
+        if (subscriptionId) {
+          if (settled.has(contractId)) {
+            if (ws.isConnected) void ws.send({ forget: subscriptionId }).catch(() => {});
+          } else {
+            subscriptions.set(contractId, subscriptionId);
+          }
+        }
+
+        if (reply.proposal_open_contract) {
+          handleContractUpdate(reply.proposal_open_contract, contractId);
+        }
+        if (settled.has(contractId)) {
+          forgetSubscription(contractId);
+          return;
+        }
+        if (!subscriptionId) scheduleRetry(contractId);
+        else retryAttempts.delete(contractId);
+      } catch {
+        scheduleRetry(contractId);
+      } finally {
+        inFlight.delete(contractId);
+      }
+    };
+
+    for (const contractId of contractIds) void requestContract(contractId);
+
+    return () => {
+      active = false;
+      unsubscribeListener();
+      retryTimers.forEach((timer) => clearTimeout(timer));
+      retryTimers.clear();
+      for (const subscriptionId of subscriptions.values()) {
+        if (ws.isConnected) void ws.send({ forget: subscriptionId }).catch(() => {});
+      }
+      subscriptions.clear();
+    };
+  }, [
+    ws,
+    isConnected,
+    account?.account_id,
+    account?.account_type,
+    storageKey,
+    openOperationIdsKey,
+    settleOperation,
+  ]);
 
   const setEnabled = useCallback((next: boolean) => {
     if (next && !isDemoAccountType(account?.account_type)) {
@@ -583,7 +736,7 @@ export function useDemoAutoExecution(args: {
     const openBotOperation = operationsRef.current.find((operation) => operation.status === 'OPEN');
     if (openBotOperation) {
       setStatus('READY');
-      setMessage(`Aguardando a liquidação da operação DEMO ${openBotOperation.contractId} antes de abrir outra entrada.`);
+      setMessage(`Acompanhando o contrato DEMO ${openBotOperation.contractId} pelo fluxo de liquidação da Deriv. Uma nova entrada só será liberada após o resultado final confirmado.`);
       return;
     }
     if (decision.status !== 'CANDIDATE' || !decision.symbol || !decision.contractType ||
