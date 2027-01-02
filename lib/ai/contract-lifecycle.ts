@@ -11,10 +11,10 @@ export interface ContractLifecycleUpdate {
 }
 
 export interface ClosedContractSummary {
-  contract_id?: number | null;
-  buy_price?: number | null;
-  sell_price?: number | null;
-  sell_time?: number | null;
+  contract_id?: number | string | null;
+  buy_price?: number | string | null;
+  sell_price?: number | string | null;
+  sell_time?: number | string | null;
 }
 
 export interface SettledContractResult {
@@ -31,18 +31,21 @@ export function findClosedContractResult(
   transactions: ClosedContractSummary[],
   contractId: number
 ): SettledContractResult | null {
-  const row = transactions.find((transaction) => transaction.contract_id === contractId);
-  if (!row ||
-    typeof row.buy_price !== 'number' || !Number.isFinite(row.buy_price) ||
-    typeof row.sell_price !== 'number' || !Number.isFinite(row.sell_price)
-  ) return null;
+  const row = transactions.find((transaction) =>
+    transaction.contract_id !== null &&
+    transaction.contract_id !== undefined &&
+    Number(transaction.contract_id) === contractId
+  );
+  if (!row) return null;
+  const buyPrice = parseContractMoney(row.buy_price);
+  const sellPrice = parseContractMoney(row.sell_price);
+  if (buyPrice === null || sellPrice === null) return null;
+  const parsedSellTime = parseContractMoney(row.sell_time);
 
   return {
-    profit: Number((row.sell_price - row.buy_price).toFixed(8)),
-    sellPrice: row.sell_price,
-    sellTime: typeof row.sell_time === 'number' && Number.isFinite(row.sell_time)
-      ? row.sell_time
-      : undefined,
+    profit: Number((sellPrice - buyPrice).toFixed(8)),
+    sellPrice,
+    sellTime: parsedSellTime !== null ? parsedSellTime : undefined,
   };
 }
 
