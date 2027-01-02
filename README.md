@@ -61,3 +61,27 @@ npm run build
 ```
 
 This produces a fully static export in the `/out` directory. Serve the contents of `/out` from any web server or static file host.
+
+
+## Open contract lifecycle
+
+When an authenticated session connects (and after each reconnect), the app makes one
+`portfolio: 1` request to restore the account's currently open contracts. It then
+subscribes to `proposal_open_contract` separately for each `contract_id`. New
+`buy` responses are watched immediately, so a purchase made after the initial
+portfolio snapshot is not missed.
+
+When Deriv reports `is_sold` or `is_expired`, the app refreshes the closed-history
+table and sends `forget` for that contract's own subscription. Cleanup never uses
+`forget_all`, because the WebSocket is shared with other parts of the app.
+
+Early sale remains subject to the latest `is_valid_to_sell` flag. The new API returns
+`bid_price` as a string but requires `sell.price` as a number; the app converts
+and validates that value before sending the request. Digit contracts settle at their
+expiry; this app does not invent an automatic early-exit threshold or Martingale
+recovery rule that is not configured in the strategy.
+
+References: [Portfolio](https://developers.deriv.com/docs/account/portfolio/),
+[Open Contract Status](https://developers.deriv.com/docs/trading/proposal-open-contract/),
+[Sell Contract](https://developers.deriv.com/docs/trading/sell/), and
+[Deriv API best practices](https://developers.deriv.com/pt/docs/best-practices/).
