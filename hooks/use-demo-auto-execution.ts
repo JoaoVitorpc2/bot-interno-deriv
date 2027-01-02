@@ -604,8 +604,8 @@ export function useDemoAutoExecution(args: {
     const scheduleProfitTableRetry = (contractId: number, delayMs = 10_000) => {
       if (!active || settled.has(contractId) || fallbackTimers.has(contractId)) return;
       const attempt = fallbackAttempts.get(contractId) ?? 0;
-      // Keep the fallback bounded; the open-contract stream is still authoritative.
-      if (attempt >= 7) return;
+      // Keep reconciling at a capped interval until Deriv confirms closure.
+      // This recovers contracts whose final WebSocket frame was missed.
       fallbackAttempts.set(contractId, attempt + 1);
       const delay = attempt === 0
         ? delayMs
@@ -645,13 +645,15 @@ export function useDemoAutoExecution(args: {
         return;
       }
 
-      // Tick contracts may not carry an expiry timestamp. Timed contracts do;
-      // reconcile against closed history shortly after that expected expiry in
-      // case the final stream frame was lost during a connection transition.
+      // Always reconcile against closed history as a safety net. Some valid
+      // POC frames omit expiry_time/date_expiry; relying on those fields alone
+      // can leave an already-settled contract OPEN forever if the final frame drops.
       const expiry = Number(update.expiry_time ?? update.date_expiry);
-      if (Number.isFinite(expiry) && expiry > 0 && !fallbackTimers.has(contractId)) {
+      if (Number.isFinite(expiry) && expiry > 0) {
         const delay = Math.max(1_500, expiry * 1000 + 3_000 - Date.now());
         scheduleProfitTableRetry(contractId, delay);
+      } else {
+        scheduleProfitTableRetry(contractId, 10_000);
       }
     };
 
