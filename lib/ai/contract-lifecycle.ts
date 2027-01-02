@@ -10,6 +10,26 @@ export interface ContractLifecycleUpdate {
   expiry_time?: number | null;
 }
 
+/**
+ * Deriv's profit_table endpoint returns at most 500 closed contracts per page.
+ * Continue with offset pagination while a full page is returned.
+ */
+export const PROFIT_TABLE_PAGE_SIZE = 500;
+
+export function nextProfitTableOffset(
+  currentOffset: number,
+  receivedCount: number,
+  pageSize = PROFIT_TABLE_PAGE_SIZE
+): number | null {
+  if (
+    !Number.isSafeInteger(currentOffset) || currentOffset < 0 ||
+    !Number.isSafeInteger(receivedCount) || receivedCount < 0 ||
+    !Number.isSafeInteger(pageSize) || pageSize <= 0
+  ) return null;
+
+  return receivedCount < pageSize ? null : currentOffset + pageSize;
+}
+
 export interface ClosedContractSummary {
   contract_id?: number | string | null;
   buy_price?: number | string | null;
