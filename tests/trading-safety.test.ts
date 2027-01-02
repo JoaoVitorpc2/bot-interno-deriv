@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, hasOneTickElapsedAfterEntry, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '../lib/ai/contract-lifecycle';
+import { advanceContractTickCount, buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, hasOneTickElapsedAfterEntry, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, normalizeOpenContractIds, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -105,6 +105,50 @@ test('DEMO executor continues only when remaining positions are confirmed non-se
     canContinueDemoEntriesWithOpenContracts([0], [0]),
     false
   );
+});
+
+test('portfolio IDs are normalized and deduplicated before per-contract subscriptions', () => {
+  assert.deepEqual(normalizeOpenContractIds([
+    { contract_id: 25913094219 },
+    { contract_id: '25913094219' },
+    { contract_id: 25910815999 },
+    { contract_id: 'invalid' },
+    { contract_id: 0 },
+    null,
+  ]), [25913094219, 25910815999]);
+});
+
+test('per-contract stream updates count post-entry ticks from the initial snapshot', () => {
+  const initial = {
+    status: 'open',
+    is_sold: 0,
+    is_valid_to_sell: 1,
+    entry_spot_time: 1_800_000_000,
+    current_spot_time: 1_800_000_000,
+  };
+  assert.equal(advanceContractTickCount(0, true, initial), 0);
+  const firstLiveTick = {
+    ...initial,
+    current_spot_time: 1_800_000_001,
+  };
+  assert.equal(advanceContractTickCount(0, false, firstLiveTick), 1);
+  assert.equal(advanceContractTickCount(1, false, {
+    ...firstLiveTick,
+    current_spot_time: 1_800_000_002,
+  }), 2);
+  assert.equal(advanceContractTickCount(0, true, {
+    ...initial,
+    current_spot_time: 1_800_000_001,
+  }), 1);
+  assert.equal(shouldSellAfterOneTick({
+    ...initial,
+    monitor_ticks_after_entry: 1,
+  }), true);
+  assert.equal(shouldSellAfterOneTick({
+    ...initial,
+    monitor_ticks_after_entry: 0,
+    current_spot_time: 1_800_000_005,
+  }), false);
 });
 
 test('one-tick exit is detected from New API entry/current spot timestamps', () => {

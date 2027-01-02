@@ -112,10 +112,16 @@ test('DerivWS completes five sequential contract subscriptions and forgets each 
     }
 
     assert.deepEqual(completed, [900001, 900002, 900003, 900004, 900005]);
+    const contractSubscriptions = fakeSocket.sent.filter((message) => message.proposal_open_contract === 1);
     assert.equal(
-      fakeSocket.sent.filter((message) => message.proposal_open_contract === 1).length,
+      contractSubscriptions.length,
       5,
-      'a new subscription must be possible only after the previous cycle has been closed'
+      'each open position must receive its own contract-specific subscription'
+    );
+    assert.deepEqual(
+      contractSubscriptions.map((message) => message.contract_id),
+      completed,
+      'every subscription must carry the exact contract_id from the account portfolio'
     );
   } finally {
     client.disconnect();

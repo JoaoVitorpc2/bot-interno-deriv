@@ -29,7 +29,7 @@ import {
 import type { ActiveSymbol, DerivAccount, DerivWS, Tick } from '@deriv/core';
 import { isDemoAccountType } from '@deriv/core';
 import type { ClosedPosition } from '@/hooks/use-closed-positions';
-import type { OpenPosition } from '@/hooks/use-open-positions';
+import type { OpenPosition, ContractMonitoringHealth } from '@/hooks/use-open-positions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -227,6 +227,7 @@ export function PrequentialAgentsPanel({
   activeAccount,
   closedPositions,
   openPositions,
+  contractMonitoring,
   refreshClosedPositions,
 }: {
   activeSymbol: ActiveSymbol | null;
@@ -238,7 +239,8 @@ export function PrequentialAgentsPanel({
   activeAccount: DerivAccount | null;
   closedPositions: ClosedPosition[];
   openPositions: OpenPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  contractMonitoring: ContractMonitoringHealth;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
 }) {
   const [activeTab, setActiveTab] = useState<'overview' | 'operations' | 'markets' | 'agents' | 'day' | 'capital'>('overview');
   const [refreshing, setRefreshing] = useState(false);
@@ -462,6 +464,42 @@ export function PrequentialAgentsPanel({
             </div>
           </div>
         )}
+
+        <div className="border-b border-border/70 px-3 py-3 sm:px-5">
+          <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-semibold">Monitor de contratos por ID</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">Uma assinatura proposal_open_contract individual para cada posição aberta da conta.</p>
+              </div>
+              <Badge variant={contractMonitoring.status === 'HEALTHY' ? 'default' : contractMonitoring.status === 'DEGRADED' ? 'destructive' : 'outline'}>
+                {contractMonitoring.status === 'HEALTHY' ? 'Ao vivo' : contractMonitoring.status === 'DEGRADED' ? 'Com falhas' : contractMonitoring.status === 'STARTING' ? 'Conectando' : 'Desconectado'}
+              </Badge>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Contratos abertos</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.openContractCount}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">IDs com assinatura</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.activeSubscriptions}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Aguardando / falhas</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.pendingSubscriptions} / {contractMonitoring.failedSubscriptions}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Último update</p>
+                <p className="mt-1 text-sm font-semibold tabular-nums">{contractMonitoring.lastUpdateAt ? new Date(contractMonitoring.lastUpdateAt).toLocaleTimeString('pt-BR') : '—'}</p>
+              </div>
+            </div>
+            {contractMonitoring.lastError && (
+              <p className="mt-2 break-words text-[11px] text-rose-600 dark:text-rose-300">{contractMonitoring.lastError}</p>
+            )}
+            <p className="mt-2 text-[10px] leading-4 text-muted-foreground">Vitórias, derrotas e vendas são atualizadas pelo evento final do contrato; o histórico não depende de esperar uma nova consulta periódica.</p>
+          </div>
+        </div>
 
         <div className="border-b border-border/70 bg-muted/30 px-3 py-2 sm:px-5">
           <div className="grid grid-cols-3 gap-1 sm:grid-cols-6">

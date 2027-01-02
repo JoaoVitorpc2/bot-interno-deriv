@@ -36,11 +36,11 @@ export function useClosedPositions(
   const lastFetchAtRef = useRef(0);
   const inFlightRef = useRef(false);
 
-  const fetch = useCallback(async () => {
+  const fetch = useCallback(async (force = false) => {
     if (!ws || !isConnected || !isAuthenticated || inFlightRef.current) return;
     // The journal also reads profit_table. Avoid duplicate polling from this hook
     // when the user changes tabs or when a position refresh is triggered.
-    if (Date.now() - lastFetchAtRef.current < 60_000) return;
+    if (!force && Date.now() - lastFetchAtRef.current < 60_000) return;
 
     inFlightRef.current = true;
     lastFetchAtRef.current = Date.now();

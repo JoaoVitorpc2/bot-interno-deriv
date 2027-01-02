@@ -54,7 +54,7 @@ interface UseDigitsTradingReturn {
   clearBuyResult: () => void;
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;

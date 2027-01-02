@@ -5,6 +5,7 @@ export interface ContractLifecycleUpdate {
   is_valid_to_sell?: number | string | boolean | null;
   entry_spot_time?: number | string | null;
   current_spot_time?: number | string | null;
+  monitor_ticks_after_entry?: number;
   status?: string | null;
   profit?: string | number | null;
   sell_price?: string | number | null;
@@ -31,6 +32,20 @@ export function nextProfitTableOffset(
   ) return null;
 
   return receivedCount < pageSize ? null : currentOffset + pageSize;
+}
+
+/**
+ * Normalize contract IDs returned by portfolio or open-contract discovery.
+ * Invalid IDs are discarded and duplicate IDs are subscribed only once.
+ */
+export function normalizeOpenContractIds(values: unknown[]): number[] {
+  return Array.from(new Set(values.map((value) => {
+    const raw = typeof value === 'object' && value !== null && 'contract_id' in value
+      ? (value as { contract_id?: unknown }).contract_id
+      : value;
+    const id = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : Number.NaN;
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  }).filter((id): id is number => id !== null)));
 }
 
 export interface ClosedContractSummary {
@@ -117,6 +132,25 @@ export function hasOneTickElapsedAfterEntry(update: ContractLifecycleUpdate): bo
   return entryTime !== null && currentTime !== null && currentTime > entryTime;
 }
 
+/**
+ * Count live proposal_open_contract stream updates after the entry snapshot.
+ * The New API removed legacy tick index fields; each subsequent per-contract
+ * spot update is therefore counted as one observed tick. On the initial
+ * snapshot, spot timestamps identify contracts that already advanced before
+ * monitoring attached.
+ */
+export function advanceContractTickCount(
+  previousCount: number,
+  isInitialUpdate: boolean,
+  update: ContractLifecycleUpdate
+): number {
+  const safePrevious = Number.isSafeInteger(previousCount) && previousCount >= 0
+    ? previousCount
+    : 0;
+  if (!isInitialUpdate) return safePrevious + 1;
+  return Math.max(safePrevious, hasOneTickElapsedAfterEntry(update) ? 1 : 0);
+}
+
 function parseContractEpoch(value: unknown): number | null {
   const parsed = typeof value === 'number'
     ? value
@@ -128,7 +162,11 @@ function parseContractEpoch(value: unknown): number | null {
 
 /** Only request an automatic early sale after a post-entry tick and API sellability confirmation. */
 export function shouldSellAfterOneTick(update: ContractLifecycleUpdate): boolean {
-  return isContractSellable(update) && hasOneTickElapsedAfterEntry(update);
+  const monitoredTicks = update.monitor_ticks_after_entry;
+  const oneTickObserved = Number.isSafeInteger(monitoredTicks)
+    ? (monitoredTicks as number) >= 1
+    : hasOneTickElapsedAfterEntry(update);
+  return isContractSellable(update) && oneTickObserved;
 }
 
 /**

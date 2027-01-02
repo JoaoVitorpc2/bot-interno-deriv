@@ -92,6 +92,7 @@ export function LiveDigits({
       clearBuyResult={trading.clearBuyResult}
       closedPositions={trading.closedPositions}
       openPositions={trading.openPositions}
+      contractMonitoring={trading.contractMonitoring}
       refreshClosedPositions={trading.refreshClosedPositions}
       appConfig={appConfig}
       editMode={editMode}

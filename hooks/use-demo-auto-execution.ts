@@ -257,6 +257,10 @@ export function useDemoAutoExecution(args: {
   const martingaleEnabledRef = useRef(false);
   const recoveryDebtRef = useRef(0);
   const recoveryStepRef = useRef(0);
+  const sellRequestsInFlightRef = useRef(new Set<number>());
+  const terminalHistoryInFlightRef = useRef(new Set<number>());
+  const terminalHistoryAttemptsRef = useRef(new Map<number, number>());
+  const terminalHistoryTimersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const seriesStakeExposureRef = useRef(0);
 
   const lastAttemptAtRef = useRef(0);
@@ -511,24 +515,103 @@ export function useDemoAutoExecution(args: {
       }
     }
 
+    const reconcileTerminalHistory = async (contractId: number): Promise<boolean> => {
+      if (!ws || !isConnected || terminalHistoryInFlightRef.current.has(contractId)) return false;
+      terminalHistoryInFlightRef.current.add(contractId);
+      try {
+        const operation = operationsRef.current.find((item) =>
+          item.contractId === contractId && item.status === 'OPEN'
+        );
+        if (!operation) return true;
+        const dateFrom = String(Math.max(0, Math.floor(operation.purchaseTime) - 60));
+        const dateTo = String(Math.floor(Date.now() / 1000));
+        let offset = 0;
+        while (true) {
+          const reply = await sendAccountHistoryRequest(() => ws.send<ProfitTableReply>({
+            profit_table: 1,
+            description: 1,
+            date_from: dateFrom,
+            date_to: dateTo,
+            limit: PROFIT_TABLE_PAGE_SIZE,
+            offset,
+            sort: 'DESC',
+          }));
+          const transactions = reply.profit_table?.transactions ?? [];
+          const result = findClosedContractResult(transactions, contractId);
+          if (result) {
+            settleOperation(contractId, result.profit, result.sellTime, result.sellPrice);
+            terminalHistoryAttemptsRef.current.delete(contractId);
+            return true;
+          }
+          const nextOffset = nextProfitTableOffset(offset, transactions.length);
+          if (nextOffset === null) return false;
+          offset = nextOffset;
+        }
+      } catch {
+        return false;
+      } finally {
+        terminalHistoryInFlightRef.current.delete(contractId);
+      }
+    };
+
+    const scheduleTerminalHistoryRetry = (contractId: number) => {
+      if (terminalHistoryTimersRef.current.has(contractId)) return;
+      const attempt = terminalHistoryAttemptsRef.current.get(contractId) ?? 0;
+      terminalHistoryAttemptsRef.current.set(contractId, attempt + 1);
+      const delay = attempt === 0
+        ? 1_000
+        : Math.min(2_000 * (2 ** Math.min(attempt, 5)), 60_000);
+      const timer = setTimeout(() => {
+        terminalHistoryTimersRef.current.delete(contractId);
+        void reconcileTerminalHistory(contractId).then((found) => {
+          if (!found) scheduleTerminalHistoryRetry(contractId);
+        });
+      }, delay);
+      terminalHistoryTimersRef.current.set(contractId, timer);
+    };
+
     for (const position of openPositions) {
       if (!isTerminalContractUpdate(position)) continue;
-      const profit = parseContractMoney(position.profit);
-      if (profit === null) continue;
+      const contractId = Number(position.contract_id);
+      const operation = operationsRef.current.find((item) =>
+        item.contractId === contractId && item.status === 'OPEN'
+      );
+      if (!operation) continue;
+
+      const reportedProfit = parseContractMoney(position.profit);
+      const buyPrice = parseContractMoney(position.buy_price) ?? operation.stake;
+      const reportedSellPrice = parseContractMoney(position.sell_price);
+      const derivedProfit = reportedSellPrice !== null && buyPrice !== null
+        ? Number((reportedSellPrice - buyPrice).toFixed(8))
+        : null;
+      const profit = reportedProfit ?? derivedProfit;
       const observedSellTime = Number.isFinite(position.sell_time)
         ? position.sell_time as number
         : undefined;
-      const reportedSellPrice = parseContractMoney(position.sell_price);
-      const buyPrice = parseContractMoney(position.buy_price);
-      const sellPrice = reportedSellPrice ?? (buyPrice === null ? null : buyPrice + profit);
-      settleOperation(
-        position.contract_id,
-        profit,
-        observedSellTime,
-        sellPrice ?? undefined
-      );
+      const sellPrice = reportedSellPrice ??
+        (profit !== null && buyPrice !== null ? buyPrice + profit : null);
+
+      if (profit !== null) {
+        settleOperation(
+          contractId,
+          profit,
+          observedSellTime,
+          sellPrice ?? undefined
+        );
+        const timer = terminalHistoryTimersRef.current.get(contractId);
+        if (timer) clearTimeout(timer);
+        terminalHistoryTimersRef.current.delete(contractId);
+        terminalHistoryAttemptsRef.current.delete(contractId);
+      } else {
+        // A terminal flag without monetary fields still means the contract
+        // ended. Fetch its exact ID from closed history immediately and retry
+        // with bounded backoff if Deriv has not indexed the settlement yet.
+        void reconcileTerminalHistory(contractId).then((found) => {
+          if (!found) scheduleTerminalHistoryRetry(contractId);
+        });
+      }
     }
-  }, [openPositions, lastPurchase, persistState, settleOperation]);
+  }, [openPositions, lastPurchase, persistState, settleOperation, ws, isConnected]);
 
   useEffect(() => {
     for (const trade of journal.learningTrades) {
@@ -538,11 +621,11 @@ export function useDemoAutoExecution(args: {
     }
   }, [journal.learningTrades, settleOperation]);
 
-  // Follow every bot-owned open contract with DerivWS.subscribe(), which
-  // registers a handler for the exact subscription ID. If the contract has
-  // already left the open-contract stream (for example after a page reload),
-  // reconcile once against profit_table, which is the New API's closed-trade
-  // history. This is a fallback, not polling; the live stream remains primary.
+  // useOpenPositions owns one individual proposal_open_contract stream for every
+  // open account position. This hook consumes those updates instead of opening
+  // a duplicate subscription for bot-owned trades. One-shot portfolio history
+  // reconciliation remains as a fallback for contracts that settled while the
+  // page was closed and therefore are absent from the open portfolio.
   useEffect(() => {
     if (
       !ws ||
@@ -563,20 +646,9 @@ export function useDemoAutoExecution(args: {
     if (contractIds.length === 0) return;
 
     let active = true;
-    const knownContractIds = new Set(contractIds);
-    const subscriptions = new Map<number, () => Promise<void>>();
-    const inFlight = new Set<number>();
     const settled = new Set<number>();
     const fallbackAttempts = new Map<number, number>();
     const fallbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
-    const sellRequestsInFlight = new Set<number>();
-
-    const forgetSubscription = (contractId: number) => {
-      const unsubscribe = subscriptions.get(contractId);
-      if (!unsubscribe) return;
-      subscriptions.delete(contractId);
-      void unsubscribe();
-    };
 
     const reconcileFromProfitTable = async (contractId: number): Promise<boolean> => {
       const operation = operationsRef.current.find((item) =>
@@ -587,11 +659,6 @@ export function useDemoAutoExecution(args: {
       try {
         const dateFrom = String(Math.max(0, Math.floor(operation.purchaseTime) - 60));
         const dateTo = String(Math.floor(Date.now() / 1000));
-        // Deriv caps profit_table at 500 rows per request. A contract that
-        // settled earlier can be older than the first page, so walk every page
-        // from the contract's purchase date until its exact ID is found or the
-        // history is exhausted. Route account-history calls through the shared
-        // pacing queue to avoid collisions with portfolio/statement requests.
         let offset = 0;
         while (active && !settled.has(contractId)) {
           const reply = await sendAccountHistoryRequest(() => ws.send<ProfitTableReply>({
@@ -609,13 +676,7 @@ export function useDemoAutoExecution(args: {
           const result = findClosedContractResult(transactions, contractId);
           if (result) {
             settled.add(contractId);
-            settleOperation(
-              contractId,
-              result.profit,
-              result.sellTime,
-              result.sellPrice
-            );
-            forgetSubscription(contractId);
+            settleOperation(contractId, result.profit, result.sellTime, result.sellPrice);
             return true;
           }
 
@@ -632,8 +693,6 @@ export function useDemoAutoExecution(args: {
     const scheduleProfitTableRetry = (contractId: number, delayMs = 10_000) => {
       if (!active || settled.has(contractId) || fallbackTimers.has(contractId)) return;
       const attempt = fallbackAttempts.get(contractId) ?? 0;
-      // Keep reconciling at a capped interval until Deriv confirms closure.
-      // This recovers contracts whose final WebSocket frame was missed.
       fallbackAttempts.set(contractId, attempt + 1);
       const delay = attempt === 0
         ? delayMs
@@ -647,155 +706,48 @@ export function useDemoAutoExecution(args: {
       fallbackTimers.set(contractId, timer);
     };
 
-    const handleContractUpdate = (data: Record<string, unknown>, fallbackId: number) => {
-      if (data.msg_type !== 'proposal_open_contract') return;
-      const update = data.proposal_open_contract as ContractLifecycleUpdate | undefined;
-      if (!update) return;
-      const contractId = Number(update.contract_id ?? fallbackId);
-      if (!knownContractIds.has(contractId) || settled.has(contractId)) return;
-
-      if (isTerminalContractUpdate(update)) {
-        const profit = parseContractMoney(update.profit);
-        if (profit === null) {
-          scheduleProfitTableRetry(contractId, 1_000);
-          return;
-        }
-        settled.add(contractId);
-        const sellTime = typeof update.sell_time === 'number' && Number.isFinite(update.sell_time)
-          ? update.sell_time
-          : undefined;
-        const sellPrice = parseContractMoney(update.sell_price) ?? undefined;
-        settleOperation(contractId, profit, sellTime, sellPrice);
-        forgetSubscription(contractId);
-        const fallbackTimer = fallbackTimers.get(contractId);
-        if (fallbackTimer) clearTimeout(fallbackTimer);
-        fallbackTimers.delete(contractId);
-        return;
-      }
-
-      // One-tick exit policy: the POC subscription delivers spot updates as
-      // ticks arrive. Once current_spot_time moves beyond entry_spot_time,
-      // request a market sale exactly once, but only if Deriv says the
-      // contract is currently sellable.
-      const operation = operationsRef.current.find((item) =>
-        item.contractId === contractId && item.status === 'OPEN'
-      );
-      if (
-        operation &&
-        operation.autoSellAfterOneTickRequested !== true &&
-        !sellRequestsInFlight.has(contractId) &&
-        shouldSellAfterOneTick(update)
-      ) {
-        const nextOperations = operationsRef.current.map((item) =>
-          item.contractId === contractId
-            ? { ...item, autoSellAfterOneTickRequested: true }
-            : item
-        );
-        operationsRef.current = nextOperations;
-        setOperations(nextOperations);
-        if (!persistState({ operations: nextOperations })) {
-          enabledRef.current = false;
-          setEnabledState(false);
-          setStatus('BLOCKED');
-          setMessage(`O contrato ${contractId} passou de um tick, mas não foi possível gravar a trava de venda única. Executor bloqueado para evitar ordens duplicadas.`);
-          return;
-        }
-
-        sellRequestsInFlight.add(contractId);
-        setMessage(`Contrato DEMO ${contractId}: um tick após a entrada foi confirmado. Solicitando encerramento a mercado.`);
-        void ws.send<SellAfterTickReply>(buildMarketSellRequest(contractId))
-          .then((reply) => {
-            if (!active || settled.has(contractId)) return;
-            const sale = reply.sell;
-            if (!sale || Number(sale.contract_id) !== contractId) {
-              setMessage(`A Deriv não confirmou a venda do contrato ${contractId}. O bot continuará verificando a liquidação sem repetir a ordem automaticamente.`);
-              scheduleProfitTableRetry(contractId, 1_000);
-              return;
-            }
-
-            const soldFor = parseContractMoney(sale.sold_for);
-            if (soldFor !== null) {
-              settled.add(contractId);
-              settleOperation(
-                contractId,
-                Number((soldFor - operation.stake).toFixed(8)),
-                Math.floor(Date.now() / 1000),
-                soldFor
-              );
-              forgetSubscription(contractId);
-              const fallbackTimer = fallbackTimers.get(contractId);
-              if (fallbackTimer) clearTimeout(fallbackTimer);
-              fallbackTimers.delete(contractId);
-              setMessage(`Contrato DEMO ${contractId} encerrado pela Deriv após o primeiro tick. Resultado registrado.`);
-            } else {
-              setMessage(`A Deriv aceitou o encerramento do contrato ${contractId}, mas não retornou o preço final. Aguardando reconciliação do histórico.`);
-              scheduleProfitTableRetry(contractId, 1_000);
-            }
-          })
-          .catch(() => {
-            // The request may have reached Deriv even if its acknowledgement
-            // was lost. Keep the persisted one-shot marker and reconcile only.
-            setMessage(`A venda do contrato ${contractId} foi solicitada, mas a confirmação não chegou. Aguardando o fluxo/histórico; a ordem não será repetida cegamente.`);
-            scheduleProfitTableRetry(contractId, 1_000);
-          })
-          .finally(() => {
-            sellRequestsInFlight.delete(contractId);
-          });
-      }
-
-      // Always reconcile against closed history as a safety net. Some valid
-      // POC frames omit expiry_time/date_expiry; relying on those fields alone
-      // can leave an already-settled contract OPEN forever if the final frame drops.
-      const expiry = Number(update.expiry_time ?? update.date_expiry);
-      if (Number.isFinite(expiry) && expiry > 0) {
-        const delay = Math.max(1_500, expiry * 1000 + 3_000 - Date.now());
-        scheduleProfitTableRetry(contractId, delay);
-      } else {
-        scheduleProfitTableRetry(contractId, 10_000);
-      }
-    };
-
-    const requestContract = async (contractId: number) => {
-      if (!active || settled.has(contractId) || inFlight.has(contractId) || subscriptions.has(contractId)) return;
-      inFlight.add(contractId);
+    const inspectRestoredContract = async (contractId: number) => {
       try {
-        const subscription = await ws.subscribe(
-          {
-            proposal_open_contract: 1,
-            contract_id: contractId,
-          },
-          (data) => handleContractUpdate(data, contractId)
-        );
-        if (!active || settled.has(contractId)) {
-          await subscription.unsubscribe();
+        const reply = await ws.send<{ proposal_open_contract?: ContractLifecycleUpdate }>({
+          proposal_open_contract: 1,
+          contract_id: contractId,
+        });
+        if (!active || settled.has(contractId)) return;
+        const update = reply.proposal_open_contract;
+        if (update && isTerminalContractUpdate(update)) {
+          const profit = parseContractMoney(update.profit);
+          if (profit !== null) {
+            settled.add(contractId);
+            settleOperation(
+              contractId,
+              profit,
+              typeof update.sell_time === 'number' ? update.sell_time : undefined,
+              parseContractMoney(update.sell_price) ?? undefined
+            );
+            return;
+          }
+          const found = await reconcileFromProfitTable(contractId);
+          if (!found) scheduleProfitTableRetry(contractId, 1_000);
           return;
         }
-        if (subscription.subscriptionId) {
-          subscriptions.set(contractId, subscription.unsubscribe);
-        } else {
-          // No active stream was created. Check closed history, then retry it
-          // with a bounded backoff rather than looping on one-shot requests.
-          const found = await reconcileFromProfitTable(contractId);
-          if (!found) scheduleProfitTableRetry(contractId, 5_000);
-        }
+
+        const expiry = Number(update?.expiry_time ?? update?.date_expiry);
+        const retryDelay = Number.isFinite(expiry) && expiry > 0
+          ? Math.max(1_500, expiry * 1000 + 3_000 - Date.now())
+          : 10_000;
+        scheduleProfitTableRetry(contractId, retryDelay);
       } catch {
-        // A closed contract may no longer be available through the open-contract
-        // endpoint. profit_table is the authoritative one-shot fallback.
         const found = await reconcileFromProfitTable(contractId);
-        if (!found) scheduleProfitTableRetry(contractId, 5_000);
-      } finally {
-        inFlight.delete(contractId);
+        if (!found) scheduleProfitTableRetry(contractId, 1_000);
       }
     };
 
-    for (const contractId of contractIds) void requestContract(contractId);
+    for (const contractId of contractIds) void inspectRestoredContract(contractId);
 
     return () => {
       active = false;
       fallbackTimers.forEach((timer) => clearTimeout(timer));
       fallbackTimers.clear();
-      for (const unsubscribe of subscriptions.values()) void unsubscribe();
-      subscriptions.clear();
     };
   }, [
     ws,
@@ -805,6 +757,92 @@ export function useDemoAutoExecution(args: {
     storageKey,
     openOperationIdsKey,
     settleOperation,
+  ]);
+
+  // Early-exit decisions consume the same per-contract update stream used by
+  // the account-wide monitor. The New API has no legacy tick index, so the
+  // monitor counts each live update after the initial contract snapshot.
+  useEffect(() => {
+    if (
+      !ws ||
+      !isConnected ||
+      !account ||
+      !isDemoAccountType(account.account_type) ||
+      !storageKey ||
+      !persistenceReadyRef.current
+    ) return;
+
+    for (const position of openPositions) {
+      const contractId = Number(position.contract_id);
+      if (!Number.isSafeInteger(contractId) || contractId <= 0) continue;
+      const operation = operationsRef.current.find((item) =>
+        item.contractId === contractId && item.status === 'OPEN'
+      );
+      if (
+        !operation ||
+        operation.autoSellAfterOneTickRequested === true ||
+        sellRequestsInFlightRef.current.has(contractId) ||
+        !shouldSellAfterOneTick(position)
+      ) continue;
+
+      const nextOperations = operationsRef.current.map((item) =>
+        item.contractId === contractId
+          ? { ...item, autoSellAfterOneTickRequested: true }
+          : item
+      );
+      operationsRef.current = nextOperations;
+      setOperations(nextOperations);
+      if (!persistState({ operations: nextOperations })) {
+        enabledRef.current = false;
+        setEnabledState(false);
+        setStatus('BLOCKED');
+        setMessage('O contrato ' + contractId + ' passou de um tick, mas não foi possível gravar a trava de venda única. Executor bloqueado para evitar ordens duplicadas.');
+        return;
+      }
+
+      sellRequestsInFlightRef.current.add(contractId);
+      setMessage('Contrato DEMO ' + contractId + ': primeiro tick pós-entrada confirmado. Solicitando encerramento a mercado.');
+      void ws.send<SellAfterTickReply>(buildMarketSellRequest(contractId))
+        .then((reply) => {
+          const sale = reply.sell;
+          if (!sale || Number(sale.contract_id) !== contractId) {
+            setMessage('A Deriv não confirmou a venda do contrato ' + contractId + '. O monitor individual continuará acompanhando a liquidação.');
+            return;
+          }
+
+          const soldFor = parseContractMoney(sale.sold_for);
+          if (soldFor !== null) {
+            settleOperation(
+              contractId,
+              Number((soldFor - operation.stake).toFixed(8)),
+              Math.floor(Date.now() / 1000),
+              soldFor
+            );
+            setMessage('Contrato DEMO ' + contractId + ' encerrado pela Deriv após o primeiro tick. Resultado registrado.');
+            void journal.refresh();
+          } else {
+            setMessage('A Deriv aceitou o encerramento do contrato ' + contractId + ', mas não retornou o preço final. A reconciliação do histórico atualizará o resultado.');
+          }
+        })
+        .catch(() => {
+          // The request may have reached Deriv even if its acknowledgement was
+          // lost. The one-shot marker prevents duplicate sales; the individual
+          // open-contract stream and profit_table fallback confirm the outcome.
+          setMessage('A venda do contrato ' + contractId + ' foi solicitada, mas a confirmação não chegou. Aguardando o monitor individual e o histórico, sem repetir a ordem.');
+        })
+        .finally(() => {
+          sellRequestsInFlightRef.current.delete(contractId);
+        });
+    }
+  }, [
+    ws,
+    isConnected,
+    account,
+    storageKey,
+    openPositions,
+    persistState,
+    settleOperation,
+    journal.refresh,
   ]);
 
   const setEnabled = useCallback((next: boolean) => {
