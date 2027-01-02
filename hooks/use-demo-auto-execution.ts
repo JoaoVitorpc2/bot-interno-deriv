@@ -885,7 +885,7 @@ export function useDemoAutoExecution(args: {
     const openBotOperation = operationsRef.current.find((operation) => operation.status === 'OPEN');
     if (openBotOperation) {
       setStatus('READY');
-      setMessage(`Acompanhando o contrato DEMO ${openBotOperation.contractId} pelo fluxo de liquidação da Deriv. Uma nova entrada só será liberada após o resultado final confirmado.`);
+      setMessage(`Monitorando o contrato DEMO ${openBotOperation.contractId} em tempo real. Após um tick posterior à entrada, o bot solicitará venda a mercado se a Deriv permitir; a próxima entrada aguarda a confirmação do fechamento.`);
       return;
     }
     if (decision.status !== 'CANDIDATE' || !decision.symbol || !decision.contractType ||
@@ -1160,7 +1160,7 @@ export function useDemoAutoExecution(args: {
           return;
         }
         setStatus('PURCHASED');
-        setMessage(`Compra DEMO confirmada · contrato ${buyReply.buy.contract_id} · duração ${allowedDuration.minLabel}. Aguardando liquidação e feedback do resultado.`);
+        setMessage(`Compra DEMO confirmada · contrato ${buyReply.buy.contract_id} · duração ${allowedDuration.minLabel}. Monitorando os ticks em tempo real; solicitará encerramento após o primeiro tick pós-entrada se a Deriv permitir.`);
         void journal.refresh();
       } catch (error) {
         if (buyRequestSent) {
