@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '../lib/ai/contract-lifecycle';
+import { buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, hasOneTickElapsedAfterEntry, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -105,6 +105,43 @@ test('DEMO executor continues only when remaining positions are confirmed non-se
     canContinueDemoEntriesWithOpenContracts([0], [0]),
     false
   );
+});
+
+test('one-tick exit is detected from New API entry/current spot timestamps', () => {
+  const afterOneTick = {
+    status: 'open',
+    is_sold: 0,
+    is_valid_to_sell: 1,
+    entry_spot_time: 1_800_000_000,
+    current_spot_time: 1_800_000_001,
+  };
+  assert.equal(hasOneTickElapsedAfterEntry(afterOneTick), true);
+  assert.equal(shouldSellAfterOneTick(afterOneTick), true);
+  assert.equal(hasOneTickElapsedAfterEntry({
+    ...afterOneTick,
+    current_spot_time: 1_800_000_000,
+  }), false);
+  assert.equal(shouldSellAfterOneTick({
+    ...afterOneTick,
+    is_valid_to_sell: 0,
+  }), false);
+  assert.equal(shouldSellAfterOneTick({
+    ...afterOneTick,
+    current_spot_time: undefined,
+  }), false);
+  assert.equal(shouldSellAfterOneTick({
+    ...afterOneTick,
+    entry_spot_time: null,
+  }), false);
+  assert.equal(shouldSellAfterOneTick({
+    ...afterOneTick,
+    is_sold: 1,
+    status: 'sold',
+  }), false);
+  assert.equal(shouldSellAfterOneTick({
+    ...afterOneTick,
+    entry_spot_time: 'not-a-time',
+  }), false);
 });
 
 test('only explicit Deriv not-sellable flags permit DEMO entries to continue', () => {
