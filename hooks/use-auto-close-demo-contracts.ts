@@ -103,6 +103,7 @@ export function useAutoCloseDemoContracts(args: {
     }
 
     if (!ws || !isConnected) {
+      startedRef.current = null;
       setState((current) => ({
         ...current,
         status: 'CHECKING',
@@ -245,6 +246,9 @@ export function useAutoCloseDemoContracts(args: {
     void run();
     return () => {
       active = false;
+      if (startedRef.current?.ws === ws && startedRef.current.accountId === accountId) {
+        startedRef.current = null;
+      }
     };
   }, [ws, isConnected, account?.account_id, account?.account_type]);
 
