@@ -9,7 +9,7 @@ import { isDurationOfferError, resolveContractDuration } from '@/lib/ai/contract
 import type { ContractsForResponse } from '@deriv/core';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
-import { isTerminalContractUpdate, parseContractMoney } from '@/lib/ai/contract-lifecycle';
+import { findClosedContractResult, isTerminalContractUpdate, parseContractMoney } from '@/lib/ai/contract-lifecycle';
 import type { ContractLifecycleUpdate } from '@/lib/ai/contract-lifecycle';
 
 interface ProposalReply {
@@ -29,9 +29,15 @@ interface BuyReply {
   };
 }
 
-interface ProposalOpenContractReply {
-  proposal_open_contract?: ContractLifecycleUpdate;
-  subscription?: { id?: string };
+interface ProfitTableReply {
+  profit_table?: {
+    transactions?: Array<{
+      contract_id: number | null;
+      buy_price: number;
+      sell_price: number;
+      sell_time: number | null;
+    }>;
+  };
 }
 
 export interface BotOperation {
@@ -517,10 +523,11 @@ export function useDemoAutoExecution(args: {
     }
   }, [journal.learningTrades, settleOperation]);
 
-  // Follow every bot-owned open contract by its own contract_id. The account-wide
-  // positions hook is useful for the UI, but this dedicated stream is the source
-  // that releases the executor lock and is restored after every authenticated
-  // socket replacement. A failed monitor read is retried; a buy is never retried.
+  // Follow every bot-owned open contract with DerivWS.subscribe(), which
+  // registers a handler for the exact subscription ID. If the contract has
+  // already left the open-contract stream (for example after a page reload),
+  // reconcile once against profit_table, which is the New API's closed-trade
+  // history. This is a fallback, not polling; the live stream remains primary.
   useEffect(() => {
     if (
       !ws ||
@@ -542,100 +549,140 @@ export function useDemoAutoExecution(args: {
 
     let active = true;
     const knownContractIds = new Set(contractIds);
-    const subscriptions = new Map<number, string>();
+    const subscriptions = new Map<number, () => Promise<void>>();
     const inFlight = new Set<number>();
-    const retryAttempts = new Map<number, number>();
-    const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
     const settled = new Set<number>();
+    const fallbackAttempts = new Map<number, number>();
+    const fallbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
     const forgetSubscription = (contractId: number) => {
-      const subscriptionId = subscriptions.get(contractId);
-      if (!subscriptionId) return;
+      const unsubscribe = subscriptions.get(contractId);
+      if (!unsubscribe) return;
       subscriptions.delete(contractId);
-      if (ws.isConnected) {
-        void ws.send({ forget: subscriptionId }).catch(() => {});
-      }
+      void unsubscribe();
     };
 
-    const scheduleRetry = (contractId: number) => {
-      if (!active || settled.has(contractId) || retryTimers.has(contractId)) return;
-      const attempt = retryAttempts.get(contractId) ?? 0;
-      const delay = Math.min(1_000 * (2 ** Math.min(attempt, 5)), 30_000);
-      retryAttempts.set(contractId, attempt + 1);
-      const timer = setTimeout(() => {
-        retryTimers.delete(contractId);
-        void requestContract(contractId);
-      }, delay);
-      retryTimers.set(contractId, timer);
-    };
+    const reconcileFromProfitTable = async (contractId: number): Promise<boolean> => {
+      const operation = operationsRef.current.find((item) =>
+        item.contractId === contractId && item.status === 'OPEN'
+      );
+      if (!operation || settled.has(contractId) || !active) return settled.has(contractId);
 
-    const handleContractUpdate = (update: ContractLifecycleUpdate, fallbackId?: number) => {
-      const contractId = Number(update.contract_id ?? fallbackId);
-      if (!knownContractIds.has(contractId) || settled.has(contractId)) return;
-      if (!isTerminalContractUpdate(update)) return;
+      try {
+        const dateFrom = String(Math.max(0, Math.floor(operation.purchaseTime) - 60));
+        const dateTo = String(Math.floor(Date.now() / 1000));
+        const reply = await ws.send<ProfitTableReply>({
+          profit_table: 1,
+          description: 1,
+          date_from: dateFrom,
+          date_to: dateTo,
+          limit: 500,
+          sort: 'DESC',
+        });
+        if (!active || settled.has(contractId)) return settled.has(contractId);
 
-      const profit = parseContractMoney(update.profit);
-      if (profit === null) {
-        // A terminal marker without a usable P&L is not enough to change the
-        // Martingale debt or allow another buy. Re-read this contract safely.
+        const result = findClosedContractResult(
+          reply.profit_table?.transactions ?? [],
+          contractId
+        );
+        if (!result) return false;
+
+        settled.add(contractId);
+        settleOperation(
+          contractId,
+          result.profit,
+          result.sellTime,
+          result.sellPrice
+        );
         forgetSubscription(contractId);
-        scheduleRetry(contractId);
-        return;
+        return true;
+      } catch {
+        return false;
       }
-
-      settled.add(contractId);
-      const sellTime = typeof update.sell_time === 'number' && Number.isFinite(update.sell_time)
-        ? update.sell_time
-        : undefined;
-      const sellPrice = parseContractMoney(update.sell_price) ?? undefined;
-      settleOperation(contractId, profit, sellTime, sellPrice);
-      forgetSubscription(contractId);
     };
 
-    const unsubscribeListener = ws.onMessage((data) => {
+    const scheduleProfitTableRetry = (contractId: number, delayMs = 10_000) => {
+      if (!active || settled.has(contractId) || fallbackTimers.has(contractId)) return;
+      const attempt = fallbackAttempts.get(contractId) ?? 0;
+      // Keep the fallback bounded; the open-contract stream is still authoritative.
+      if (attempt >= 7) return;
+      fallbackAttempts.set(contractId, attempt + 1);
+      const delay = attempt === 0
+        ? delayMs
+        : Math.min(10_000 * (2 ** Math.min(attempt, 3)), 60_000);
+      const timer = setTimeout(() => {
+        fallbackTimers.delete(contractId);
+        void reconcileFromProfitTable(contractId).then((found) => {
+          if (!found) scheduleProfitTableRetry(contractId);
+        });
+      }, delay);
+      fallbackTimers.set(contractId, timer);
+    };
+
+    const handleContractUpdate = (data: Record<string, unknown>, fallbackId: number) => {
       if (data.msg_type !== 'proposal_open_contract') return;
       const update = data.proposal_open_contract as ContractLifecycleUpdate | undefined;
       if (!update) return;
-      handleContractUpdate(update);
-    });
+      const contractId = Number(update.contract_id ?? fallbackId);
+      if (!knownContractIds.has(contractId) || settled.has(contractId)) return;
+
+      if (isTerminalContractUpdate(update)) {
+        const profit = parseContractMoney(update.profit);
+        if (profit === null) {
+          scheduleProfitTableRetry(contractId, 1_000);
+          return;
+        }
+        settled.add(contractId);
+        const sellTime = typeof update.sell_time === 'number' && Number.isFinite(update.sell_time)
+          ? update.sell_time
+          : undefined;
+        const sellPrice = parseContractMoney(update.sell_price) ?? undefined;
+        settleOperation(contractId, profit, sellTime, sellPrice);
+        forgetSubscription(contractId);
+        const fallbackTimer = fallbackTimers.get(contractId);
+        if (fallbackTimer) clearTimeout(fallbackTimer);
+        fallbackTimers.delete(contractId);
+        return;
+      }
+
+      // Tick contracts may not carry an expiry timestamp. Timed contracts do;
+      // reconcile against closed history shortly after that expected expiry in
+      // case the final stream frame was lost during a connection transition.
+      const expiry = Number(update.expiry_time ?? update.date_expiry);
+      if (Number.isFinite(expiry) && expiry > 0 && !fallbackTimers.has(contractId)) {
+        const delay = Math.max(1_500, expiry * 1000 + 3_000 - Date.now());
+        scheduleProfitTableRetry(contractId, delay);
+      }
+    };
 
     const requestContract = async (contractId: number) => {
       if (!active || settled.has(contractId) || inFlight.has(contractId) || subscriptions.has(contractId)) return;
       inFlight.add(contractId);
       try {
-        const reply = await ws.send<ProposalOpenContractReply>({
-          proposal_open_contract: 1,
-          contract_id: contractId,
-          subscribe: 1,
-        });
-        if (!active) {
-          const lateSubscriptionId = reply.subscription?.id;
-          if (lateSubscriptionId && ws.isConnected) {
-            void ws.send({ forget: lateSubscriptionId }).catch(() => {});
-          }
+        const subscription = await ws.subscribe(
+          {
+            proposal_open_contract: 1,
+            contract_id: contractId,
+          },
+          (data) => handleContractUpdate(data, contractId)
+        );
+        if (!active || settled.has(contractId)) {
+          await subscription.unsubscribe();
           return;
         }
-
-        const subscriptionId = reply.subscription?.id;
-        if (subscriptionId) {
-          if (settled.has(contractId)) {
-            if (ws.isConnected) void ws.send({ forget: subscriptionId }).catch(() => {});
-          } else {
-            subscriptions.set(contractId, subscriptionId);
-          }
+        if (subscription.subscriptionId) {
+          subscriptions.set(contractId, subscription.unsubscribe);
+        } else {
+          // No active stream was created. Check closed history, then retry it
+          // with a bounded backoff rather than looping on one-shot requests.
+          const found = await reconcileFromProfitTable(contractId);
+          if (!found) scheduleProfitTableRetry(contractId, 5_000);
         }
-
-        if (reply.proposal_open_contract) {
-          handleContractUpdate(reply.proposal_open_contract, contractId);
-        }
-        if (settled.has(contractId)) {
-          forgetSubscription(contractId);
-          return;
-        }
-        if (!subscriptionId) scheduleRetry(contractId);
-        else retryAttempts.delete(contractId);
       } catch {
-        scheduleRetry(contractId);
+        // A closed contract may no longer be available through the open-contract
+        // endpoint. profit_table is the authoritative one-shot fallback.
+        const found = await reconcileFromProfitTable(contractId);
+        if (!found) scheduleProfitTableRetry(contractId, 5_000);
       } finally {
         inFlight.delete(contractId);
       }
@@ -645,12 +692,9 @@ export function useDemoAutoExecution(args: {
 
     return () => {
       active = false;
-      unsubscribeListener();
-      retryTimers.forEach((timer) => clearTimeout(timer));
-      retryTimers.clear();
-      for (const subscriptionId of subscriptions.values()) {
-        if (ws.isConnected) void ws.send({ forget: subscriptionId }).catch(() => {});
-      }
+      fallbackTimers.forEach((timer) => clearTimeout(timer));
+      fallbackTimers.clear();
+      for (const unsubscribe of subscriptions.values()) void unsubscribe();
       subscriptions.clear();
     };
   }, [
