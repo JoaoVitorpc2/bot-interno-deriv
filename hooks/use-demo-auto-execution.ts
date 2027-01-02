@@ -345,9 +345,18 @@ export function useDemoAutoExecution(args: {
     martingaleEnabledRef.current = next;
     setMartingaleEnabledState(next);
     if (!persistState({ martingaleEnabled: next })) {
-      martingaleEnabledRef.current = previous;
-      setMartingaleEnabledState(previous);
-      setMessage('Não foi possível salvar a configuração do Martingale; o estado anterior foi mantido.');
+      if (next) {
+        martingaleEnabledRef.current = previous;
+        setMartingaleEnabledState(previous);
+        setMessage('Não foi possível salvar a configuração do Martingale; ele permaneceu desligado.');
+      } else {
+        // Turning recovery off must remain possible even if storage is full.
+        // Disarm the executor as well so no new entry can use stale persisted state.
+        enabledRef.current = false;
+        setEnabledState(false);
+        setStatus('BLOCKED');
+        setMessage('Martingale pausado na sessão, mas não foi possível salvar o estado. Executor desarmado; não haverá novas entradas até o armazenamento voltar.');
+      }
       return;
     }
     setMessage(next
