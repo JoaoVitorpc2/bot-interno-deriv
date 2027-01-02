@@ -9,7 +9,8 @@ import { isDurationOfferError, resolveContractDuration } from '@/lib/ai/contract
 import type { ContractsForResponse } from '@deriv/core';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
-import { findClosedContractResult, isTerminalContractUpdate, parseContractMoney } from '@/lib/ai/contract-lifecycle';
+import { findClosedContractResult, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '@/lib/ai/contract-lifecycle';
+import { sendAccountHistoryRequest } from '@/lib/ai/profit-table-budget';
 import type { ContractLifecycleUpdate } from '@/lib/ai/contract-lifecycle';
 
 interface ProposalReply {
@@ -32,10 +33,10 @@ interface BuyReply {
 interface ProfitTableReply {
   profit_table?: {
     transactions?: Array<{
-      contract_id: number | null;
-      buy_price: number;
-      sell_price: number;
-      sell_time: number | null;
+      contract_id: number | string | null;
+      buy_price: number | string | null;
+      sell_price: number | string | null;
+      sell_time: number | string | null;
     }>;
   };
 }
@@ -571,31 +572,43 @@ export function useDemoAutoExecution(args: {
       try {
         const dateFrom = String(Math.max(0, Math.floor(operation.purchaseTime) - 60));
         const dateTo = String(Math.floor(Date.now() / 1000));
-        const reply = await ws.send<ProfitTableReply>({
-          profit_table: 1,
-          description: 1,
-          date_from: dateFrom,
-          date_to: dateTo,
-          limit: 500,
-          sort: 'DESC',
-        });
-        if (!active || settled.has(contractId)) return settled.has(contractId);
+        // Deriv caps profit_table at 500 rows per request. A contract that
+        // settled earlier can be older than the first page, so walk every page
+        // from the contract's purchase date until its exact ID is found or the
+        // history is exhausted. Route account-history calls through the shared
+        // pacing queue to avoid collisions with portfolio/statement requests.
+        let offset = 0;
+        while (active && !settled.has(contractId)) {
+          const reply = await sendAccountHistoryRequest(() => ws.send<ProfitTableReply>({
+            profit_table: 1,
+            description: 1,
+            date_from: dateFrom,
+            date_to: dateTo,
+            limit: PROFIT_TABLE_PAGE_SIZE,
+            offset,
+            sort: 'DESC',
+          }));
+          if (!active || settled.has(contractId)) return settled.has(contractId);
 
-        const result = findClosedContractResult(
-          reply.profit_table?.transactions ?? [],
-          contractId
-        );
-        if (!result) return false;
+          const transactions = reply.profit_table?.transactions ?? [];
+          const result = findClosedContractResult(transactions, contractId);
+          if (result) {
+            settled.add(contractId);
+            settleOperation(
+              contractId,
+              result.profit,
+              result.sellTime,
+              result.sellPrice
+            );
+            forgetSubscription(contractId);
+            return true;
+          }
 
-        settled.add(contractId);
-        settleOperation(
-          contractId,
-          result.profit,
-          result.sellTime,
-          result.sellPrice
-        );
-        forgetSubscription(contractId);
-        return true;
+          const nextOffset = nextProfitTableOffset(offset, transactions.length);
+          if (nextOffset === null) return false;
+          offset = nextOffset;
+        }
+        return settled.has(contractId);
       } catch {
         return false;
       }
