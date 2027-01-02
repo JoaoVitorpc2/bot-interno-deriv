@@ -105,6 +105,16 @@ export function isContractSellable(update: ContractLifecycleUpdate): boolean {
   return !isTerminalContractUpdate(update) && isSetFlag(update.is_valid_to_sell);
 }
 
+/**
+ * Distinguish an explicit API "not sellable" value from an omitted field.
+ * An absent flag is unknown and must not release the DEMO entry gate.
+ */
+export function isContractExplicitlyNotSellable(update: ContractLifecycleUpdate): boolean {
+  const value = update.is_valid_to_sell;
+  return !isTerminalContractUpdate(update) &&
+    (value === 0 || value === '0' || value === false);
+}
+
 /** Deriv market-sale request: price 0 means accept the current market price. */
 export function buildMarketSellRequest(contractId: number): { sell: number; price: 0 } {
   if (!Number.isSafeInteger(contractId) || contractId <= 0) {
