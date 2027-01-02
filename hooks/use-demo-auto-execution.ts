@@ -15,7 +15,7 @@ interface ProposalReply {
     id: string;
     ask_price: number;
     payout: number;
-    validation_params?: { stake?: { min?: string } };
+    validation_params?: { stake?: { min?: string; max?: string } };
   };
 }
 
@@ -318,12 +318,18 @@ export function useDemoAutoExecution(args: {
     seriesStakeExposureRef.current = Number(nextExposure.toFixed(2));
     setRecoveryDebtState(recoveryDebtRef.current);
     setRecoveryStepState(nextStep);
-    persistState({
+    const persisted = persistState({
       operations: nextOperations,
       recoveryDebt: recoveryDebtRef.current,
       recoveryStep: nextStep,
       seriesStakeExposure: seriesStakeExposureRef.current,
     });
+    if (!persisted) {
+      enabledRef.current = false;
+      setEnabledState(false);
+      setStatus('BLOCKED');
+      setMessage('O resultado foi atualizado na tela, mas não foi possível salvar o histórico e o saldo de recuperação. Novas compras bloqueadas até restabelecer o armazenamento.');
+    }
   }, [persistState]);
 
   const setMartingaleEnabled = useCallback((next: boolean) => {
@@ -425,13 +431,25 @@ export function useDemoAutoExecution(args: {
 
   useEffect(() => {
     for (const position of openPositions) {
-      const isClosed = !!position.is_sold || !!position.is_expired || position.status !== 'open';
+      const isClosed = !!position.is_sold || !!position.is_expired ||
+        ['sold', 'won', 'lost', 'cancelled'].includes(position.status);
       if (!isClosed) continue;
       const profit = typeof position.profit === 'string' && position.profit.trim() !== ''
         ? Number(position.profit)
         : Number.NaN;
       if (Number.isFinite(profit)) {
-        settleOperation(position.contract_id, profit, position.date_expiry, Number(position.buy_price) + profit);
+        const observedSellTime = Number.isFinite(position.sell_time)
+          ? position.sell_time as number
+          : undefined;
+        const sellPrice = typeof position.sell_price === 'string' && position.sell_price.trim() !== ''
+          ? Number(position.sell_price)
+          : Number(position.buy_price) + profit;
+        settleOperation(
+          position.contract_id,
+          profit,
+          observedSellTime,
+          Number.isFinite(sellPrice) ? sellPrice : undefined
+        );
       }
     }
   }, [openPositions, settleOperation]);
