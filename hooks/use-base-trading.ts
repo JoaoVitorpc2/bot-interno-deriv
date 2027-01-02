@@ -42,7 +42,7 @@ export interface UseBaseTradingReturn {
   openPositions: OpenPosition[];
   closedPositions: ClosedPosition[];
   refreshClosedPositions: () => Promise<void>;
-  sellContract: (contractId: number, bidPrice: string) => Promise<void>;
+  sellContract: (contractId: number, bidPrice: string, isValidToSell: boolean) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
   clearSellError: () => void;
@@ -113,13 +113,23 @@ export function useBaseTrading({
     });
   }, [ws, isConnected, localize]);
 
-  const { positions: openPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
+  const { positions: openPositions, settledRevision } = useOpenPositions(
+    ws,
+    isConnected,
+    isAuthenticated
+  );
 
   const { positions: closedPositions, refresh: refreshClosedPositions } = useClosedPositions(
     ws,
     isConnected,
     isAuthenticated
   );
+
+  // Refresh the closed-history table only after Deriv reports a settled
+  // contract, not on a timer or by repeatedly polling portfolio.
+  useEffect(() => {
+    if (settledRevision > 0) void refreshClosedPositions();
+  }, [settledRevision, refreshClosedPositions]);
 
   const {
     sellContract: sellContractRaw,
@@ -130,8 +140,8 @@ export function useBaseTrading({
 
   // Refresh the closed-positions table after each successful sell.
   const sellContract = useCallback(
-    async (contractId: number, bidPrice: string) => {
-      await sellContractRaw(contractId, bidPrice);
+    async (contractId: number, bidPrice: string, isValidToSell: boolean) => {
+      await sellContractRaw(contractId, bidPrice, isValidToSell);
       await refreshClosedPositions();
     },
     [sellContractRaw, refreshClosedPositions]
