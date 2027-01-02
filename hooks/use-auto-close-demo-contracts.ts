@@ -7,6 +7,7 @@ import type { OpenPosition } from '@/hooks/use-open-positions';
 import {
   buildMarketSellRequest,
   canContinueDemoEntriesWithOpenContracts,
+  isContractExplicitlyNotSellable,
   isContractSellable,
   isTerminalContractUpdate,
   parseContractMoney,
@@ -197,7 +198,11 @@ export function useAutoCloseDemoContracts(args: {
 
             if (!isContractSellable(contract)) {
               waitingForSellableRef.current.add(contractId);
-              confirmedNotSellableRef.current.add(contractId);
+              if (isContractExplicitlyNotSellable(contract)) {
+                confirmedNotSellableRef.current.add(contractId);
+              } else {
+                confirmedNotSellableRef.current.delete(contractId);
+              }
               remainingContractIds.push(contractId);
               continue;
             }
@@ -304,7 +309,7 @@ export function useAutoCloseDemoContracts(args: {
         completedRef.current.has(contractId)
       ) continue;
 
-      if (!isTerminalContractUpdate(position) && !isContractSellable(position)) {
+      if (isContractExplicitlyNotSellable(position)) {
         if (!confirmedNotSellableRef.current.has(contractId)) {
           confirmedNotSellableRef.current.add(contractId);
           setState((current) => {
