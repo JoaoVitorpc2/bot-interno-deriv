@@ -7,6 +7,8 @@ import type { DailyTradingJournalResult } from '@/hooks/use-daily-trading-journa
 import type { MarketCoordinatorDecision } from '@/lib/ai/market-coordinator';
 import { isDurationOfferError, resolveContractDuration } from '@/lib/ai/contract-duration';
 import type { ContractsForResponse } from '@deriv/core';
+import type { OpenPosition } from '@/hooks/use-open-positions';
+import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
 
 interface ProposalReply {
   proposal?: {
@@ -25,6 +27,23 @@ interface BuyReply {
   };
 }
 
+export interface BotOperation {
+  contractId: number;
+  symbol: string;
+  contractType: string;
+  stake: number;
+  currency: string;
+  purchaseTime: number;
+  status: 'OPEN' | 'WON' | 'LOST' | 'CLOSED';
+  profit: number | null;
+  sellPrice: number | null;
+  sellTime: number | null;
+  martingaleEnabledAtEntry: boolean;
+  martingaleStep: number;
+  recoveryDebtBefore: number;
+  targetProfit: number;
+}
+
 interface PersistedExecutionState {
   version: 1;
   dayKey: string;
@@ -35,6 +54,11 @@ interface PersistedExecutionState {
   pendingBuy: boolean;
   successfulTradesToday: number;
   lastPurchase: { contractId: number; buyPrice: number; at: number } | null;
+  operations?: BotOperation[];
+  martingaleEnabled?: boolean;
+  recoveryDebt?: number;
+  recoveryStep?: number;
+  seriesStakeExposure?: number;
 }
 
 export interface DemoAutoExecutionState {
@@ -43,7 +67,12 @@ export interface DemoAutoExecutionState {
   status: 'OFF' | 'BLOCKED' | 'READY' | 'BUYING' | 'PURCHASED' | 'ERROR';
   message: string;
   lastPurchase: { contractId: number; buyPrice: number; at: number } | null;
+  operations: BotOperation[];
+  martingaleEnabled: boolean;
+  recoveryDebt: number;
+  recoveryStep: number;
   setEnabled: (enabled: boolean) => void;
+  setMartingaleEnabled: (enabled: boolean) => void;
 }
 
 const SUPPORTED_AUTOMATIC_TYPES = new Set([
@@ -88,6 +117,11 @@ function defaultPersistedState(dayKey = localDayKey()): PersistedExecutionState 
     pendingBuy: false,
     successfulTradesToday: 0,
     lastPurchase: null,
+    operations: [],
+    martingaleEnabled: false,
+    recoveryDebt: 0,
+    recoveryStep: 0,
+    seriesStakeExposure: 0,
   };
 }
 
@@ -117,6 +151,26 @@ function readPersistedState(key: string): PersistedExecutionState | null {
       ? { contractId: purchase.contractId, buyPrice: purchase.buyPrice, at: purchase.at }
       : null;
 
+    const operations = Array.isArray(parsed.operations)
+      ? parsed.operations.filter((operation) =>
+          operation &&
+          Number.isFinite(operation.contractId) &&
+          typeof operation.symbol === 'string' &&
+          typeof operation.contractType === 'string' &&
+          Number.isFinite(operation.stake) &&
+          typeof operation.currency === 'string' &&
+          Number.isFinite(operation.purchaseTime) &&
+          ['OPEN', 'WON', 'LOST', 'CLOSED'].includes(operation.status) &&
+          (operation.profit === null || Number.isFinite(operation.profit)) &&
+          (operation.sellPrice === null || Number.isFinite(operation.sellPrice)) &&
+          (operation.sellTime === null || Number.isFinite(operation.sellTime)) &&
+          typeof operation.martingaleEnabledAtEntry === 'boolean' &&
+          Number.isInteger(operation.martingaleStep) &&
+          Number.isFinite(operation.recoveryDebtBefore) &&
+          Number.isFinite(operation.targetProfit)
+        ).slice(0, 250) as BotOperation[]
+      : [];
+
     return {
       version: 1,
       dayKey: parsed.dayKey,
@@ -126,6 +180,11 @@ function readPersistedState(key: string): PersistedExecutionState | null {
       pendingBuy: parsed.pendingBuy,
       successfulTradesToday: parsed.successfulTradesToday as number,
       lastPurchase,
+      operations,
+      martingaleEnabled: parsed.martingaleEnabled === true,
+      recoveryDebt: typeof parsed.recoveryDebt === 'number' && Number.isFinite(parsed.recoveryDebt) && parsed.recoveryDebt > 0 ? parsed.recoveryDebt : 0,
+      recoveryStep: typeof parsed.recoveryStep === 'number' && Number.isInteger(parsed.recoveryStep) && parsed.recoveryStep >= 0 ? parsed.recoveryStep : 0,
+      seriesStakeExposure: typeof parsed.seriesStakeExposure === 'number' && Number.isFinite(parsed.seriesStakeExposure) && parsed.seriesStakeExposure > 0 ? parsed.seriesStakeExposure : 0,
     };
   } catch {
     return null;
@@ -154,13 +213,23 @@ export function useDemoAutoExecution(args: {
   account: DerivAccount | null;
   decision: MarketCoordinatorDecision;
   journal: DailyTradingJournalResult;
+  openPositions: OpenPosition[];
 }): DemoAutoExecutionState {
-  const { ws, isConnected, account, decision, journal } = args;
+  const { ws, isConnected, account, decision, journal, openPositions } = args;
   const [enabled, setEnabledState] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<DemoAutoExecutionState['status']>('OFF');
   const [message, setMessage] = useState('Execução automática desligada.');
   const [lastPurchase, setLastPurchase] = useState<DemoAutoExecutionState['lastPurchase']>(null);
+  const [operations, setOperations] = useState<BotOperation[]>([]);
+  const [martingaleEnabled, setMartingaleEnabledState] = useState(false);
+  const [recoveryDebt, setRecoveryDebtState] = useState(0);
+  const [recoveryStep, setRecoveryStepState] = useState(0);
+  const operationsRef = useRef<BotOperation[]>([]);
+  const martingaleEnabledRef = useRef(false);
+  const recoveryDebtRef = useRef(0);
+  const recoveryStepRef = useRef(0);
+  const seriesStakeExposureRef = useRef(0);
 
   const lastAttemptAtRef = useRef(0);
   const lastCandidateRef = useRef('');
@@ -188,10 +257,97 @@ export function useDemoAutoExecution(args: {
       pendingBuy: pendingBuyRef.current,
       successfulTradesToday: successfulTradesTodayRef.current,
       lastPurchase,
+      operations: operationsRef.current,
+      martingaleEnabled: martingaleEnabledRef.current,
+      recoveryDebt: recoveryDebtRef.current,
+      recoveryStep: recoveryStepRef.current,
+      seriesStakeExposure: seriesStakeExposureRef.current,
       ...overrides,
     };
     return writePersistedState(storageKey, state);
   }, [storageKey, lastPurchase]);
+
+  const settleOperation = useCallback((
+    contractId: number,
+    profit: number,
+    sellTime?: number,
+    sellPrice?: number
+  ) => {
+    if (!Number.isFinite(profit)) return;
+    const operation = operationsRef.current.find((item) => item.contractId === contractId && item.status === 'OPEN');
+    if (!operation) return;
+
+    const closedAt = Number.isFinite(sellTime) ? sellTime as number : Math.floor(Date.now() / 1000);
+    const finalSellPrice = Number.isFinite(sellPrice) ? sellPrice as number : operation.stake + profit;
+    const status: BotOperation['status'] = profit > 0.005 ? 'WON' : profit < -0.005 ? 'LOST' : 'CLOSED';
+    const updatedOperation: BotOperation = {
+      ...operation,
+      status,
+      profit,
+      sellPrice: finalSellPrice,
+      sellTime: closedAt,
+    };
+    const nextOperations = operationsRef.current
+      .map((item) => item.contractId === contractId ? updatedOperation : item)
+      .slice(0, 250);
+    operationsRef.current = nextOperations;
+    setOperations(nextOperations);
+
+    let nextDebt = recoveryDebtRef.current;
+    let nextStep = recoveryStepRef.current;
+    let nextExposure = seriesStakeExposureRef.current;
+    if (operation.recoveryDebtBefore > 0) {
+      nextDebt = profit > 0
+        ? Math.max(0, operation.recoveryDebtBefore - profit)
+        : operation.recoveryDebtBefore + Math.abs(profit);
+      nextStep = nextDebt <= 0.01 ? 0 : operation.martingaleStep + 1;
+    } else if (profit < -0.005 && operation.martingaleEnabledAtEntry) {
+      nextDebt = Math.abs(profit) + operation.targetProfit;
+      nextStep = 1;
+    } else {
+      nextDebt = 0;
+      nextStep = 0;
+    }
+    if (nextDebt <= 0.01) {
+      nextDebt = 0;
+      nextStep = 0;
+      nextExposure = 0;
+    }
+    recoveryDebtRef.current = Number(nextDebt.toFixed(2));
+    recoveryStepRef.current = nextStep;
+    seriesStakeExposureRef.current = Number(nextExposure.toFixed(2));
+    setRecoveryDebtState(recoveryDebtRef.current);
+    setRecoveryStepState(nextStep);
+    persistState({
+      operations: nextOperations,
+      recoveryDebt: recoveryDebtRef.current,
+      recoveryStep: nextStep,
+      seriesStakeExposure: seriesStakeExposureRef.current,
+    });
+  }, [persistState]);
+
+  const setMartingaleEnabled = useCallback((next: boolean) => {
+    if (next && !isDemoAccountType(account?.account_type)) {
+      setMessage('Martingale bloqueado: disponível somente em conta DEMO.');
+      return;
+    }
+    if (next && (!storageKey || !persistenceReadyRef.current)) {
+      setMessage('Martingale bloqueado: não foi possível confirmar a persistência local das travas.');
+      return;
+    }
+    const previous = martingaleEnabledRef.current;
+    martingaleEnabledRef.current = next;
+    setMartingaleEnabledState(next);
+    if (!persistState({ martingaleEnabled: next })) {
+      martingaleEnabledRef.current = previous;
+      setMartingaleEnabledState(previous);
+      setMessage('Não foi possível salvar a configuração do Martingale; o estado anterior foi mantido.');
+      return;
+    }
+    setMessage(next
+      ? `Martingale DEMO ativado. Recuperação limitada a ${MARTINGALE_MAX_RECOVERY_STEPS} etapas, com teto de stake e exposição da série.`
+      : 'Martingale pausado. O saldo de recuperação pendente foi preservado; novas entradas usarão a stake-base.');
+  }, [account?.account_type, storageKey, persistState]);
 
   // Restore the persisted duplicate/pending-buy lock before arming the executor.
   useEffect(() => {
@@ -205,7 +361,14 @@ export function useDemoAutoExecution(args: {
     localDayRef.current = localDayKey();
 
     const saved = readPersistedState(storageKey);
-    const restored = saved?.dayKey === localDayRef.current ? saved : defaultPersistedState();
+    const restored = saved?.dayKey === localDayRef.current ? saved : {
+      ...defaultPersistedState(),
+      operations: saved?.operations ?? [],
+      martingaleEnabled: saved?.martingaleEnabled ?? false,
+      recoveryDebt: saved?.recoveryDebt ?? 0,
+      recoveryStep: saved?.recoveryStep ?? 0,
+      seriesStakeExposure: saved?.seriesStakeExposure ?? 0,
+    };
     lastAttemptAtRef.current = restored.lastAttemptAt;
     lastCandidateRef.current = restored.lastCandidateKey;
     const legacyLastPurchaseConfirmsCandidate = !restored.lastSuccessfulCandidateKey &&
@@ -216,6 +379,15 @@ export function useDemoAutoExecution(args: {
     pendingBuyRef.current = restored.pendingBuy;
     successfulTradesTodayRef.current = restored.successfulTradesToday;
     setLastPurchase(restored.lastPurchase);
+    operationsRef.current = restored.operations ?? [];
+    setOperations(operationsRef.current);
+    martingaleEnabledRef.current = restored.martingaleEnabled === true;
+    setMartingaleEnabledState(martingaleEnabledRef.current);
+    recoveryDebtRef.current = restored.recoveryDebt ?? 0;
+    setRecoveryDebtState(recoveryDebtRef.current);
+    recoveryStepRef.current = restored.recoveryStep ?? 0;
+    setRecoveryStepState(recoveryStepRef.current);
+    seriesStakeExposureRef.current = restored.seriesStakeExposure ?? 0;
 
     persistenceReadyRef.current = writePersistedState(storageKey, restored);
     if (restored.pendingBuy) {
@@ -250,6 +422,25 @@ export function useDemoAutoExecution(args: {
       setMessage('Conta desconectada. Execução automática desarmada.');
     }
   }, [account]);
+
+  useEffect(() => {
+    for (const position of openPositions) {
+      const isClosed = !!position.is_sold || !!position.is_expired || position.status !== 'open';
+      if (!isClosed) continue;
+      const profit = Number(position.profit);
+      if (Number.isFinite(profit)) {
+        settleOperation(position.contract_id, profit, position.date_expiry, Number(position.buy_price) + profit);
+      }
+    }
+  }, [openPositions, settleOperation]);
+
+  useEffect(() => {
+    for (const trade of journal.learningTrades) {
+      if (trade.status === 'CLOSED' && trade.profit !== null && trade.sellTime !== null) {
+        settleOperation(trade.contractId, trade.profit, trade.sellTime, trade.sellPrice ?? undefined);
+      }
+    }
+  }, [journal.learningTrades, settleOperation]);
 
   const setEnabled = useCallback((next: boolean) => {
     if (next && !isDemoAccountType(account?.account_type)) {
@@ -321,6 +512,12 @@ export function useDemoAutoExecution(args: {
       setMessage('Aguardando conexão autenticada e conta DEMO.');
       return;
     }
+    const openBotOperation = operationsRef.current.find((operation) => operation.status === 'OPEN');
+    if (openBotOperation) {
+      setStatus('READY');
+      setMessage(`Aguardando a liquidação da operação DEMO ${openBotOperation.contractId} antes de abrir outra entrada.`);
+      return;
+    }
     if (decision.status !== 'CANDIDATE' || !decision.symbol || !decision.contractType ||
       decision.probability === null || !Number.isFinite(decision.probability) ||
       decision.probability < 0 || decision.probability > 1) {
@@ -358,18 +555,18 @@ export function useDemoAutoExecution(args: {
       return;
     }
 
-    // Never derive the automatic stake from the account balance. The Deriv
-    // proposal API accepts a monetary amount with at most two decimal places.
-    const amount = Number(AUTO_STAKE_AMOUNT.toFixed(2));
-    if (balance < amount) {
+    // The base stake remains fixed. Recovery stakes are calculated only after a
+    // fresh base-stake quote and are bounded by the recovery helper's hard caps.
+    const baseAmount = Number(AUTO_STAKE_AMOUNT.toFixed(2));
+    if (balance < baseAmount) {
       setStatus('BLOCKED');
-      setMessage(`Saldo DEMO insuficiente para a stake fixa de ${amount.toFixed(2)} ${account.currency}.`);
+      setMessage(`Saldo DEMO insuficiente para a stake fixa de ${baseAmount.toFixed(2)} ${account.currency}.`);
       return;
     }
     const neuralProbability = journal.predictOutcome({
       symbol: candidateSymbol,
       contractType: candidateContractType,
-      amount,
+      amount: baseAmount,
       timestamp: Math.floor(Date.now() / 1000),
     });
     const candidateKey = `${candidateSymbol}:${candidateContractType}:${decision.barrier ?? ''}:${decision.evaluated}:${signalProbability.toFixed(5)}`;
@@ -421,11 +618,13 @@ export function useDemoAutoExecution(args: {
           return resolveContractDuration(contract);
         };
 
-        const buildProposalRequest = (duration: ReturnType<typeof resolveContractDuration>) =>
-          buildDerivProposalRequest({
+        const buildProposalRequest = (
+          duration: ReturnType<typeof resolveContractDuration>,
+          proposalAmount: number
+        ) => buildDerivProposalRequest({
             contractType: candidateContractType,
             symbol: candidateSymbol,
-            amount,
+            amount: proposalAmount,
             duration: duration.duration,
             durationUnit: duration.durationUnit,
             basis: 'stake',
@@ -450,7 +649,7 @@ export function useDemoAutoExecution(args: {
           setMessage(
             `Duração validada pela Deriv: ${allowedDuration.minLabel} a ${allowedDuration.maxLabel}. Solicitando proposta…`
           );
-          proposalReply = await ws.send<ProposalReply>(buildProposalRequest(allowedDuration));
+          proposalReply = await ws.send<ProposalReply>(buildProposalRequest(allowedDuration, baseAmount));
         } catch (proposalError) {
           // A stale contract catalogue may race a market/session change. Refresh
           // once and retry proposal only (never retry a buy automatically).
@@ -468,15 +667,47 @@ export function useDemoAutoExecution(args: {
           setMessage(
             `A Deriv atualizou os limites. Nova proposta com duração ${allowedDuration.minLabel}…`
           );
-          proposalReply = await ws.send<ProposalReply>(buildProposalRequest(allowedDuration));
+          proposalReply = await ws.send<ProposalReply>(buildProposalRequest(allowedDuration, baseAmount));
         }
-        const proposal = proposalReply.proposal;
+        let proposal = proposalReply.proposal;
         if (!proposal || !proposal.id || !Number.isFinite(proposal.ask_price) || !Number.isFinite(proposal.payout) || proposal.payout <= 0) {
           throw new Error('A Deriv não retornou uma proposta válida.');
         }
+        const recoveryDebtBefore = recoveryDebtRef.current;
+        const recoveryStepForTrade = recoveryStepRef.current;
+        const martingaleAtEntry = martingaleEnabledRef.current;
+        let amount = baseAmount;
+        if (martingaleAtEntry && recoveryDebtBefore > 0) {
+          const profitRatio = (proposal.payout - proposal.ask_price) / proposal.ask_price;
+          const recoveryQuote = calculateMartingaleRecoveryStake({
+            recoveryDebt: recoveryDebtBefore,
+            profitRatio,
+            baseStake: baseAmount,
+            accountBalance: balance,
+            seriesStakeExposure: seriesStakeExposureRef.current,
+            recoveryStep: recoveryStepForTrade,
+          });
+          if (recoveryQuote.stake === null) {
+            throw new Error(recoveryQuote.reason ?? 'A recuperação excede os limites de risco configurados.');
+          }
+          amount = recoveryQuote.stake;
+          if (amount > baseAmount + 0.001) {
+            setMessage(`Martingale DEMO: validando stake de recuperação de ${amount.toFixed(2)} ${account.currency}…`);
+            const recoveryReply = await ws.send<ProposalReply>(buildProposalRequest(allowedDuration, amount));
+            proposal = recoveryReply.proposal;
+            if (!proposal || !proposal.id || !Number.isFinite(proposal.ask_price) || !Number.isFinite(proposal.payout) || proposal.payout <= 0) {
+              throw new Error('A Deriv não retornou uma proposta válida para a stake de recuperação. Nenhuma compra foi enviada.');
+            }
+          }
+          const quotedRecoveryProfit = proposal.payout - proposal.ask_price;
+          if (quotedRecoveryProfit + 0.01 < recoveryDebtBefore) {
+            throw new Error('A proposta atual não cobre a perda acumulada e a meta de recuperação. Nenhuma compra foi enviada.');
+          }
+        }
         const minStake = Number(proposal.validation_params?.stake?.min ?? 0);
-        if (minStake > amount || proposal.ask_price > amount + 0.01) {
-          throw new Error(`Proposta recusada pelo controle de stake. Mínimo informado: ${minStake || 'indisponível'}.`);
+        const maxStake = Number(proposal.validation_params?.stake?.max ?? Number.POSITIVE_INFINITY);
+        if (minStake > amount || amount > maxStake || proposal.ask_price > amount + 0.01) {
+          throw new Error(`Proposta recusada pelo controle de stake. Limites informados: ${minStake || 'indisponível'}–${Number.isFinite(maxStake) ? maxStake : 'indisponível'}.`);
         }
         // Deliberately do not compare the model probability with payout break-even.
         // The user requested that payout economics must not block DEMO entries.
@@ -523,7 +754,33 @@ export function useDemoAutoExecution(args: {
           at: buyReply.buy.purchase_time,
         };
         setLastPurchase(purchase);
-        if (!persistState({ pendingBuy: false, lastSuccessfulCandidateKey: candidateKey, successfulTradesToday: successfulTradesTodayRef.current, lastPurchase: purchase })) {
+        const operation: BotOperation = {
+          contractId: buyReply.buy.contract_id,
+          symbol: candidateSymbol,
+          contractType: candidateContractType,
+          stake: buyReply.buy.buy_price,
+          currency: account.currency,
+          purchaseTime: buyReply.buy.purchase_time,
+          status: 'OPEN',
+          profit: null,
+          sellPrice: null,
+          sellTime: null,
+          martingaleEnabledAtEntry: martingaleAtEntry,
+          martingaleStep: recoveryStepForTrade,
+          recoveryDebtBefore,
+          targetProfit: martingaleAtEntry && recoveryDebtBefore <= 0
+            ? Math.max(0, proposal.payout - proposal.ask_price)
+            : 0,
+        };
+        const nextOperations = [operation, ...operationsRef.current]
+          .filter((item, index, rows) => rows.findIndex((candidate) => candidate.contractId === item.contractId) === index)
+          .slice(0, 250);
+        operationsRef.current = nextOperations;
+        setOperations(nextOperations);
+        seriesStakeExposureRef.current = recoveryDebtBefore > 0
+          ? Number((seriesStakeExposureRef.current + buyReply.buy.buy_price).toFixed(2))
+          : martingaleAtEntry ? Number(buyReply.buy.buy_price.toFixed(2)) : 0;
+        if (!persistState({ pendingBuy: false, lastSuccessfulCandidateKey: candidateKey, successfulTradesToday: successfulTradesTodayRef.current, lastPurchase: purchase, operations: nextOperations, seriesStakeExposure: seriesStakeExposureRef.current })) {
           pendingBuyRef.current = true;
           setStatus('BLOCKED');
           setMessage(`Compra DEMO ${purchase.contractId} confirmada, mas a trava local não pôde ser gravada. Novas compras bloqueadas.`);
@@ -579,8 +836,22 @@ export function useDemoAutoExecution(args: {
     decision.reason,
     journal.predictOutcome,
     journal.refresh,
+    openPositions,
+    operations,
     persistState,
   ]);
 
-  return { enabled, busy, status, message, lastPurchase, setEnabled };
+  return {
+    enabled,
+    busy,
+    status,
+    message,
+    lastPurchase,
+    operations,
+    martingaleEnabled,
+    recoveryDebt,
+    recoveryStep,
+    setEnabled,
+    setMartingaleEnabled,
+  };
 }
