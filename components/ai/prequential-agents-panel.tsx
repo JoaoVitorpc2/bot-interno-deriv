@@ -457,7 +457,7 @@ export function PrequentialAgentsPanel({
                 </p>
               )}
               <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
-                A venda antecipada usa o preço de mercado atual e pode realizar lucro ou prejuízo. Contas reais não são afetadas.
+                A venda antecipada usa o preço de mercado atual e pode realizar lucro ou prejuízo. Se a Deriv confirmar que uma posição ainda não é vendável, o executor DEMO pode continuar enquanto a monitora. Contas reais não são afetadas.
               </p>
             </div>
           </div>
