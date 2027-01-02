@@ -2,6 +2,7 @@ export interface ContractLifecycleUpdate {
   contract_id?: number | string;
   is_sold?: number | string | boolean | null;
   is_expired?: number | string | boolean | null;
+  is_valid_to_sell?: number | string | boolean | null;
   status?: string | null;
   profit?: string | number | null;
   sell_price?: string | number | null;
@@ -94,6 +95,22 @@ export function isTerminalContractUpdate(
   return isSetFlag(update.is_sold) ||
     isSetFlag(update.is_expired) ||
     TERMINAL_CONTRACT_STATUSES.has(status);
+}
+
+/**
+ * The New API requires is_valid_to_sell before an early sale. Do not infer
+ * sellability from status, bid price, or elapsed time.
+ */
+export function isContractSellable(update: ContractLifecycleUpdate): boolean {
+  return !isTerminalContractUpdate(update) && isSetFlag(update.is_valid_to_sell);
+}
+
+/** Deriv market-sale request: price 0 means accept the current market price. */
+export function buildMarketSellRequest(contractId: number): { sell: number; price: 0 } {
+  if (!Number.isSafeInteger(contractId) || contractId <= 0) {
+    throw new Error("A valid positive contract_id is required for a market sale.");
+  }
+  return { sell: contractId, price: 0 };
 }
 
 /** Parse Deriv monetary fields at the API boundary without treating blanks as 0. */
