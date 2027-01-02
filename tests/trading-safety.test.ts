@@ -7,6 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
+import { isTerminalContractUpdate, parseContractMoney } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -84,6 +85,26 @@ test('automatic execution account gate accepts normalized DEMO labels only', () 
   assert.equal(isDemoAccountType('virtual'), false);
   assert.equal(isDemoAccountType(undefined), false);
   assert.equal(isDemoAccountType(null), false);
+});
+
+test('contract settlement requires an explicit terminal flag or status', () => {
+  assert.equal(isTerminalContractUpdate({ status: null, is_sold: 0, is_expired: 0 }), false);
+  assert.equal(isTerminalContractUpdate({ status: 'open', is_sold: 0, is_expired: 0 }), false);
+  assert.equal(isTerminalContractUpdate({ status: 'won' }), true);
+  assert.equal(isTerminalContractUpdate({ status: 'lost' }), true);
+  assert.equal(isTerminalContractUpdate({ status: 'sold' }), true);
+  assert.equal(isTerminalContractUpdate({ status: 'cancelled' }), true);
+  assert.equal(isTerminalContractUpdate({ is_sold: 1 }), true);
+  assert.equal(isTerminalContractUpdate({ is_expired: '1' }), true);
+});
+
+test('contract money parser rejects missing and malformed settlement values', () => {
+  assert.equal(parseContractMoney('0.35'), 0.35);
+  assert.equal(parseContractMoney(-0.12), -0.12);
+  assert.equal(parseContractMoney(''), null);
+  assert.equal(parseContractMoney(null), null);
+  assert.equal(parseContractMoney('not-a-number'), null);
+  assert.equal(parseContractMoney(Number.POSITIVE_INFINITY), null);
 });
 
 test('scanner stream windows rotate across all 95 symbols without gaps', () => {
