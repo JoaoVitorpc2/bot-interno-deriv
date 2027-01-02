@@ -109,6 +109,13 @@ test('profit table reconciles the exact closed contract by id', () => {
     sellTime: 1_800_000_030,
   });
   assert.equal(findClosedContractResult(transactions, 123), null);
+  assert.deepEqual(findClosedContractResult([
+    { contract_id: '25913094219', buy_price: '0.35', sell_price: '0.63', sell_time: '1800000030' },
+  ], 25913094219), {
+    profit: 0.28,
+    sellPrice: 0.63,
+    sellTime: 1_800_000_030,
+  });
   assert.equal(findClosedContractResult([
     { contract_id: 123, buy_price: 0.35, sell_price: null },
   ], 123), null);
