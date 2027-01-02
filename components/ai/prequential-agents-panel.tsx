@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   Cpu,
   Gauge,
   Layers,
+  ListChecks,
   CalendarDays,
   Clock,
   Loader2,
@@ -28,7 +29,7 @@ import {
 import type { ActiveSymbol, DerivAccount, DerivWS, Tick } from '@deriv/core';
 import { isDemoAccountType } from '@deriv/core';
 import type { ClosedPosition } from '@/hooks/use-closed-positions';
-import type { OpenPosition } from '@/hooks/use-open-positions';
+import type { OpenPosition, ContractMonitoringHealth } from '@/hooks/use-open-positions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -36,9 +37,11 @@ import { usePrequentialAi } from '@/hooks/use-prequential-ai';
 import { useMarketScanner } from '@/hooks/use-market-scanner';
 import { useDailyTradingJournal } from '@/hooks/use-daily-trading-journal';
 import { useDemoAutoExecution } from '@/hooks/use-demo-auto-execution';
+import { useAutoCloseDemoContracts } from '@/hooks/use-auto-close-demo-contracts';
 import { evaluateCapitalProgression } from '@/lib/ai/capital-progression-agent';
 import { coordinateMarkets } from '@/lib/ai/market-coordinator';
 import type { ContractFamily, MarketCoordinatorDecision, MarketScannerRow } from '@/lib/ai/market-coordinator';
+import { MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
 
 function percent(value: number | null): string {
   return value === null || !Number.isFinite(value) ? '—' : `${(value * 100).toFixed(1)}%`;
@@ -224,6 +227,7 @@ export function PrequentialAgentsPanel({
   activeAccount,
   closedPositions,
   openPositions,
+  contractMonitoring,
   refreshClosedPositions,
 }: {
   activeSymbol: ActiveSymbol | null;
@@ -235,9 +239,10 @@ export function PrequentialAgentsPanel({
   activeAccount: DerivAccount | null;
   closedPositions: ClosedPosition[];
   openPositions: OpenPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  contractMonitoring: ContractMonitoringHealth;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
 }) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'markets' | 'agents' | 'day' | 'capital'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'operations' | 'markets' | 'agents' | 'day' | 'capital'>('overview');
   const [refreshing, setRefreshing] = useState(false);
   const [eventPage, setEventPage] = useState(0);
   const snapshot = usePrequentialAi(
@@ -274,13 +279,39 @@ export function PrequentialAgentsPanel({
     }
     return coordinateMarkets(scanner.markets, coordinatorFeedback);
   }, [scanner.status, scanner.markets, scanner.watchedCount, scanner.error, coordinatorFeedback]);
+  const autoClose = useAutoCloseDemoContracts({
+    ws,
+    isConnected,
+    account: activeAccount,
+    openPositions,
+  });
   const autoExecution = useDemoAutoExecution({
     ws,
     isConnected,
     account: activeAccount,
     decision,
     journal,
+    openPositions,
+    entryGateOpen: autoClose.entryGateOpen,
   });
+  const appliedStartupSettlementsRef = useRef(new Set<number>());
+  useEffect(() => {
+    for (const settlement of autoClose.settlements) {
+      if (appliedStartupSettlementsRef.current.has(settlement.contractId)) continue;
+      appliedStartupSettlementsRef.current.add(settlement.contractId);
+      autoExecution.recordExternalSettlement(
+        settlement.contractId,
+        settlement.profit,
+        settlement.sellTime,
+        settlement.sellPrice
+      );
+    }
+  }, [autoClose.settlements, autoExecution.recordExternalSettlement]);
+
+  useEffect(() => {
+    if (autoClose.status !== 'DONE') return;
+    void Promise.all([refreshClosedPositions(), journal.refresh()]);
+  }, [autoClose.status, refreshClosedPositions, journal.refresh]);
   const balance = Number.parseFloat(activeAccount?.balance ?? '0');
   const currency = activeAccount?.currency ?? 'USD';
   const capitalHistory = useMemo(() => journal.learningTrades
@@ -297,6 +328,7 @@ export function PrequentialAgentsPanel({
 
   const tabs = [
     { id: 'overview' as const, label: 'Visão geral', icon: Gauge },
+    { id: 'operations' as const, label: 'Operações', icon: ListChecks },
     { id: 'markets' as const, label: 'Mercados', icon: Radar },
     { id: 'agents' as const, label: 'Agentes', icon: BrainCircuit },
     { id: 'day' as const, label: 'Dia', icon: CalendarDays },
@@ -347,6 +379,11 @@ export function PrequentialAgentsPanel({
   const topAgent = [...aggregateAgents]
     .filter((agent) => ['momentum', 'mean-reversion', 'breakout', 'coordinator'].some((id) => id === agent.id) && agent.brier !== null)
     .sort((left, right) => (left.brier ?? 1) - (right.brier ?? 1))[0];
+  const botOpenOperations = autoExecution.operations.filter((operation) => operation.status === 'OPEN');
+  const botClosedOperations = autoExecution.operations.filter((operation) => operation.status !== 'OPEN');
+  const botWins = autoExecution.operations.filter((operation) => operation.status === 'WON').length;
+  const botLosses = autoExecution.operations.filter((operation) => operation.status === 'LOST').length;
+  const botRealizedPnl = botClosedOperations.reduce((sum, operation) => sum + (operation.profit ?? 0), 0);
 
   useEffect(() => {
     if (activeTab !== 'capital' || !activeAccountId) return;
@@ -406,8 +443,77 @@ export function PrequentialAgentsPanel({
           </div>
         </div>
 
+        {isDemoAccountType(activeAccount?.account_type) && (
+          <div className="border-b border-border/70 px-3 py-3 sm:px-5">
+            <div className={`rounded-xl border p-3 ${autoClose.status === 'PARTIAL' || autoClose.status === 'ERROR' ? 'border-amber-500/30 bg-amber-500/5' : 'border-emerald-500/25 bg-emerald-500/5'}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-semibold">Encerramento automático da conta DEMO</p>
+                <Badge variant={autoClose.status === 'DONE' ? 'default' : autoClose.status === 'PARTIAL' || autoClose.status === 'ERROR' ? 'destructive' : 'outline'}>
+                  {autoClose.status === 'CHECKING' ? 'Conferindo contratos' : autoClose.status === 'DONE' ? 'Concluído' : autoClose.status === 'PARTIAL' ? 'Parcial' : autoClose.status === 'ERROR' ? 'Falha' : 'Aguardando'}
+                </Badge>
+              </div>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">{autoClose.message}</p>
+              {autoClose.remainingContractIds.length > 0 && (
+                <p className="mt-1 break-words text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  Ainda abertos: {autoClose.remainingContractIds.join(', ')}
+                </p>
+              )}
+              <p className="mt-1 text-[10px] leading-4 text-muted-foreground">
+                A venda antecipada usa o preço de mercado atual e pode realizar lucro ou prejuízo. Se a Deriv confirmar que uma posição ainda não é vendável, o executor DEMO pode continuar enquanto a monitora. Contas reais não são afetadas.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="border-b border-border/70 px-3 py-3 sm:px-5">
+          <div className="rounded-xl border border-border/70 bg-background/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-semibold">Monitor de contratos por ID</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">Uma assinatura proposal_open_contract individual para cada posição aberta da conta.</p>
+              </div>
+              <Badge variant={contractMonitoring.status === 'HEALTHY' ? 'default' : contractMonitoring.status === 'DEGRADED' ? 'destructive' : 'outline'}>
+                {contractMonitoring.status === 'HEALTHY' ? 'Ao vivo' : contractMonitoring.status === 'DEGRADED' ? 'Com falhas' : contractMonitoring.status === 'STARTING' ? 'Conectando' : 'Desconectado'}
+              </Badge>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Contratos abertos</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.openContractCount}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Assinaturas por contract_id</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.activeSubscriptions}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Pendentes / falhas</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.pendingSubscriptions} / {contractMonitoring.failedSubscriptions}</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Fluxo de transações</p>
+                <p className="mt-1 text-sm font-semibold">{contractMonitoring.transactionStreamReady ? 'Conectado' : 'Indisponível'}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.transactionEvents} eventos recebidos</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Histórico de atualizações</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.contractUpdateHistoryLoaded}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.contractUpdateHistoryPending} pendentes · {contractMonitoring.contractUpdateHistoryFailed} falhas</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Último update / transação</p>
+                <p className="mt-1 text-sm font-semibold tabular-nums">{contractMonitoring.lastUpdateAt ? new Date(contractMonitoring.lastUpdateAt).toLocaleTimeString('pt-BR') : '—'}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.lastTransactionAt ? new Date(contractMonitoring.lastTransactionAt).toLocaleTimeString('pt-BR') : 'Sem evento'}</p>
+              </div>
+            </div>
+            {contractMonitoring.lastError && (
+              <p className="mt-2 break-words text-[11px] text-rose-600 dark:text-rose-300">{contractMonitoring.lastError}</p>
+            )}
+            <p className="mt-2 text-[10px] leading-4 text-muted-foreground">Vitórias, derrotas e vendas são atualizadas pelo evento final do contrato; o histórico não depende de esperar uma nova consulta periódica.</p>
+          </div>
+        </div>
+
         <div className="border-b border-border/70 bg-muted/30 px-3 py-2 sm:px-5">
-          <div className="grid grid-cols-5 gap-1">
+          <div className="grid grid-cols-3 gap-1 sm:grid-cols-6">
             {tabs.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -678,6 +784,140 @@ export function PrequentialAgentsPanel({
             </div>
           )}
 
+          {activeTab === 'operations' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold">Operações do bot</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Compras confirmadas pelo executor nesta versão, separadas por conta e atualizadas quando o contrato é liquidado.
+                  </p>
+                </div>
+                <Button type="button" size="sm" variant="outline" disabled={refreshing || journal.status === 'LOADING'} onClick={() => void handleRefreshHistory()}>
+                  <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshing || journal.status === 'LOADING' ? 'animate-spin' : ''}`} /> Atualizar
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <StatTile label="Operações registradas" value={autoExecution.operations.length.toString()} detail="compras confirmadas pelo bot" icon={Activity} />
+                <StatTile label="Em aberto" value={botOpenOperations.length.toString()} detail="aguardando liquidação" icon={Clock} />
+                <StatTile label="Vitórias / perdas" value={`${botWins} / ${botLosses}`} detail="contratos encerrados" icon={BarChart3} />
+                <StatTile label="Resultado realizado" value={money(botRealizedPnl, currency)} detail={currency} icon={CircleDollarSign} />
+              </div>
+
+              <div className="rounded-2xl border border-border/70 bg-background/60 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="h-4 w-4 text-primary" />
+                      <p className="text-sm font-semibold">Martingale protegido</p>
+                      <Badge variant={autoExecution.martingaleEnabled ? 'default' : 'outline'}>
+                        {autoExecution.martingaleEnabled ? 'Ativo em DEMO' : 'Desligado'}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
+                      Stake-base de {money(0.35, currency)}. No máximo {MARTINGALE_MAX_RECOVERY_STEPS} etapas; stake de recuperação limitada a 4× a base e 1% do saldo, com exposição total da sequência limitada a 7× a base e 3% do saldo.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={autoExecution.martingaleEnabled ? 'destructive' : 'default'}
+                    disabled={!isDemoAccountType(activeAccount?.account_type) || (!autoExecution.martingaleEnabled && botOpenOperations.length > 0)}
+                    onClick={() => autoExecution.setMartingaleEnabled(!autoExecution.martingaleEnabled)}
+                  >
+                    {autoExecution.martingaleEnabled ? 'Pausar Martingale' : 'Ativar Martingale DEMO'}
+                  </Button>
+                </div>
+                <p className="mt-2 text-[11px] leading-5 text-muted-foreground">{autoExecution.message}</p>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <div className="rounded-xl bg-muted/50 p-3">
+                    <p className="text-[11px] text-muted-foreground">Valor pendente de recuperação</p>
+                    <p className="mt-1 text-base font-bold tabular-nums">{money(autoExecution.recoveryDebt, currency)}</p>
+                  </div>
+                  <div className="rounded-xl bg-muted/50 p-3">
+                    <p className="text-[11px] text-muted-foreground">Próxima etapa</p>
+                    <p className="mt-1 text-base font-bold tabular-nums">{autoExecution.recoveryDebt > 0 ? `${autoExecution.recoveryStep}/${MARTINGALE_MAX_RECOVERY_STEPS}` : '0/2'}</p>
+                  </div>
+                </div>
+                {botOpenOperations.length > 0 && (
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    A configuração do Martingale fica bloqueada enquanto uma operação do bot estiver aberta.
+                  </p>
+                )}
+                {autoExecution.recoveryDebt > 0 && !autoExecution.martingaleEnabled && (
+                  <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    Existe recuperação pendente. Com o Martingale pausado, novas entradas usam apenas a stake-base; o saldo pendente é preservado.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold">Histórico de operações</h4>
+                <Badge variant="outline">{autoExecution.operations.length} registradas</Badge>
+              </div>
+              {autoExecution.operations.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border p-6 text-center">
+                  <ListChecks className="mx-auto h-6 w-6 text-muted-foreground" />
+                  <p className="mt-2 text-sm font-medium">Nenhuma operação do bot registrada nesta versão.</p>
+                  <p className="mt-1 text-xs text-muted-foreground">As próximas compras confirmadas aparecerão aqui. O histórico antigo da conta não é classificado automaticamente como operação do bot.</p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {autoExecution.operations.map((operation) => {
+                    const statusLabel = operation.status === 'OPEN'
+                      ? 'Em aberto'
+                      : operation.status === 'WON'
+                        ? 'Ganho'
+                        : operation.status === 'LOST'
+                          ? 'Perda'
+                          : 'Encerrada';
+                    const profitColor = operation.profit === null
+                      ? 'text-muted-foreground'
+                      : operation.profit >= 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400';
+                    return (
+                      <div key={operation.contractId} className="rounded-xl border border-border/70 bg-background/60 p-3.5">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold">{operation.symbol} · {tradeTypeLabel(operation.contractType)}</p>
+                            <p className="mt-0.5 text-[11px] text-muted-foreground">Contrato {operation.contractId} · {localDateTime(operation.purchaseTime)}</p>
+                          </div>
+                          <Badge variant={operation.status === 'OPEN' ? 'outline' : operation.status === 'WON' ? 'default' : 'secondary'}>{statusLabel}</Badge>
+                        </div>
+                        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                          <div>
+                            <p className="text-[10px] text-muted-foreground">Stake</p>
+                            <p className="text-sm font-semibold tabular-nums">{money(operation.stake, operation.currency)}</p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-muted-foreground">Resultado</p>
+                            <p className={`text-sm font-semibold tabular-nums ${profitColor}`}>{money(operation.profit, operation.currency)}</p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-muted-foreground">Martingale</p>
+                            <p className="text-sm font-semibold">{operation.martingaleEnabledAtEntry ? `Etapa ${operation.martingaleStep}/${MARTINGALE_MAX_RECOVERY_STEPS}` : 'Desativado'}</p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] text-muted-foreground">Liquidação</p>
+                            <p className="text-sm font-semibold">{operation.sellTime ? localDateTime(operation.sellTime) : '—'}</p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/5 p-3">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <p className="text-[11px] leading-5 text-muted-foreground">
+                  O Martingale apenas tenta compensar perdas com uma próxima proposta cujo lucro potencial cubra o valor pendente. A proposta é recalculada antes da compra; se o payout, o saldo ou os limites de exposição não forem suficientes, a ordem é bloqueada. Isso não garante recuperação nem lucro e pode encerrar a sequência com prejuízo.
+                </p>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'day' && (
             <div className="space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -844,7 +1084,7 @@ export function PrequentialAgentsPanel({
 
               <div className="flex items-start gap-2 rounded-2xl border border-amber-500/25 bg-amber-500/5 p-3.5">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <p className="text-xs leading-5 text-muted-foreground">Martingale não cria vantagem matemática nem garante recuperação. O agente compara progressões apenas em simulação, com teto de exposição e bloqueio por drawdown. Ele não altera a stake real, não aumenta entradas após perdas e não executa ordens. Mesmo um resultado positivo no histórico pode falhar no futuro.</p>
+                <p className="text-xs leading-5 text-muted-foreground">Martingale não cria vantagem matemática nem garante recuperação. Esta aba avalia progressões apenas em simulação e não controla a execução. A progressão opcional restrita à DEMO fica separada na aba Operações, com limites rígidos de etapas e exposição. Mesmo um resultado positivo no histórico pode falhar no futuro.</p>
               </div>
             </div>
           )}

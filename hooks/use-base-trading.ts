@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useCallback } from 'react';
+import { useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
 import { useActiveSymbols, useTicks } from '@deriv/core';
 import type { DerivWS, ActiveSymbol, Tick, DurationLimits, ContractInfo } from '@deriv/core';
 import { useAppTranslations } from '@/components/custom/i18n-provider';
-import { useOpenPositions, type OpenPosition } from './use-open-positions';
+import { useOpenPositions, type OpenPosition, type ContractMonitoringHealth } from './use-open-positions';
+import { isTerminalContractUpdate } from '@/lib/ai/contract-lifecycle';
 import { useClosedPositions, type ClosedPosition } from './use-closed-positions';
 import { useSellContract } from './use-sell-contract';
 
@@ -40,8 +41,9 @@ export interface UseBaseTradingReturn {
   durationLimits: DurationLimits;
   defaultStake: number;
   openPositions: OpenPosition[];
+  contractMonitoring: ContractMonitoringHealth;
   closedPositions: ClosedPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
@@ -124,13 +126,30 @@ export function useBaseTrading({
     });
   }, [ws, isConnected, localize]);
 
-  const { positions: openPositions } = useOpenPositions(ws, isConnected, isAuthenticated);
+  const { positions: openPositions, monitoring: contractMonitoring } = useOpenPositions(ws, isConnected, isAuthenticated);
 
   const { positions: closedPositions, refresh: refreshClosedPositions } = useClosedPositions(
     ws,
     isConnected,
     isAuthenticated
   );
+
+  const terminalPositionSignature = openPositions
+    .filter((position) => isTerminalContractUpdate(position))
+    .map((position) => String(position.contract_id))
+    .sort()
+    .join('|');
+  const previousTerminalPositionSignatureRef = useRef('');
+  useEffect(() => {
+    const previous = previousTerminalPositionSignatureRef.current;
+    previousTerminalPositionSignatureRef.current = terminalPositionSignature;
+    if (terminalPositionSignature && terminalPositionSignature !== previous) {
+      // A terminal win/loss is already confirmed by the per-contract stream.
+      // Force the closed-position table refresh immediately instead of waiting
+      // for the normal 60-second API pacing window.
+      void refreshClosedPositions(true);
+    }
+  }, [terminalPositionSignature, refreshClosedPositions]);
 
   const {
     sellContract: sellContractRaw,
@@ -164,6 +183,7 @@ export function useBaseTrading({
     durationLimits,
     defaultStake,
     openPositions,
+    contractMonitoring,
     closedPositions,
     refreshClosedPositions,
     sellContract,

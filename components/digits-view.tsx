@@ -32,6 +32,7 @@ import type {
   DerivWS,
 } from '@deriv/core';
 import type { ContractMode, TradeType, DigitStats, ClosedPosition, OpenPosition } from '../lib/types';
+import type { ContractMonitoringHealth } from '@/hooks/use-open-positions';
 import { ALL_CONTROL_KEYS } from '../lib/app-config';
 import type { ControlKey, DigitsAppConfig } from '../lib/app-config';
 
@@ -110,7 +111,8 @@ export interface DigitsViewProps {
   clearBuyResult: () => void;
   closedPositions: ClosedPosition[];
   openPositions: OpenPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  contractMonitoring: ContractMonitoringHealth;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
   // Branding (used by preview route; no-op in the real app)
   logoSrc?: string;
   appName?: string;
@@ -174,6 +176,7 @@ export function DigitsView({
   clearBuyResult,
   closedPositions,
   openPositions,
+  contractMonitoring,
   refreshClosedPositions,
   logoSrc,
   appName,
@@ -589,6 +592,7 @@ export function DigitsView({
           activeAccount={activeAccount}
           closedPositions={closedPositions}
           openPositions={openPositions}
+          contractMonitoring={contractMonitoring}
           refreshClosedPositions={refreshClosedPositions}
         />
       )}

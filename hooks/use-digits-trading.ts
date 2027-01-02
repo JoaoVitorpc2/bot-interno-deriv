@@ -15,6 +15,7 @@ import type {
 } from '@deriv/core';
 import { useBaseTrading } from '@/hooks/use-base-trading';
 import type { UseBaseTradingParams } from '@/hooks/use-base-trading';
+import type { ContractMonitoringHealth } from '@/hooks/use-open-positions';
 import { computeDigitStats, getLastDigit } from '../lib/digit-stats';
 import type { ContractMode, TradeType, DigitStats, OpenPosition, ClosedPosition } from '../lib/types';
 
@@ -53,8 +54,9 @@ interface UseDigitsTradingReturn {
   buyError: string | null;
   clearBuyResult: () => void;
   openPositions: OpenPosition[];
+  contractMonitoring: ContractMonitoringHealth;
   closedPositions: ClosedPosition[];
-  refreshClosedPositions: () => Promise<void>;
+  refreshClosedPositions: (force?: boolean) => Promise<void>;
   sellContract: (contractId: number, bidPrice: string) => Promise<void>;
   sellingId: number | null;
   sellError: string | null;
@@ -79,6 +81,7 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
     durationLimits,
     defaultStake,
     openPositions,
+    contractMonitoring,
     closedPositions,
     refreshClosedPositions,
     sellContract,
@@ -196,6 +199,7 @@ export function useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated
     buyError,
     clearBuyResult,
     openPositions,
+    contractMonitoring,
     closedPositions,
     refreshClosedPositions,
     sellContract,

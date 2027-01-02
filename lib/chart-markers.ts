@@ -3,6 +3,7 @@
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { formatSignedAmount, isGainPosition } from '@/lib/locale-format';
 import { openPositionProfit } from '@/lib/position-amounts';
+import { isTerminalContractUpdate } from '@/lib/ai/contract-lifecycle';
 
 /**
  * Contract marker types supported by SmartCharts.
@@ -53,19 +54,21 @@ const UP_CONTRACTS = new Set(['CALL', 'CALLE']);
 const DOWN_CONTRACTS = new Set(['PUT', 'PUTE']);
 
 /**
- * Determines the SmartCharts marker contract type.
- * Accumulators → 'AccumulatorContract'.
- * Rise/Fall with tick_count → 'TickContract'.
- * Rise/Fall without tick_count (time-based) → 'NonTickContract'.
+ * The New API removed legacy per-tick marker fields.
+ * Keep the accumulator-specific marker and use spot/time markers for
+ * other contracts without inferring a tick counter from unrelated updates.
  */
-function getMarkerContractType(
-  contractType: string,
-  tickCount: number
-): ContractMarkerType {
-  if (ACCUMULATOR_TYPES.has(contractType)) {
-    return 'AccumulatorContract';
-  }
-  return tickCount > 0 ? 'TickContract' : 'NonTickContract';
+function getMarkerContractType(contractType: string): ContractMarkerType {
+  return ACCUMULATOR_TYPES.has(contractType)
+    ? 'AccumulatorContract'
+    : 'NonTickContract';
+}
+
+function parseSpot(value: string | number | null | undefined): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
@@ -92,13 +95,13 @@ function formatProfitLossText(profit: number, currency: string, locale: string):
  * Calculates a full contract marker from a live open position.
  *
  * Marker anatomy for an open NonTickContract / TickContract:
- *  - entrySpot      @ entry_tick_time with entry_spot quote
+ *  - entrySpot      @ entry_spot_time with entry_spot quote
  *  - startTime      @ date_start (expanded line, only for the last contract)
  *  - contractMarker @ date_start (the pill/arrow — tick chart only, granularity=0)
  *  - exitTimeCollapsed @ date_expiry (time-based contracts only)
  *
  * Marker anatomy for AccumulatorContract:
- *  - entrySpot  @ entry_tick_time with entry_spot quote
+ *  - entrySpot  @ entry_spot_time with entry_spot quote
  *  - startTime  @ date_start (only for the last active contract)
  *
  * @param position       - An open position from useOpenPositions
@@ -116,23 +119,21 @@ export function calculateMarkerFromPosition(
   if (!position.date_start) return null;
 
   const contractType = position.contract_type ?? '';
-  const tickCount = position.tick_count ?? 0;
-  const type = getMarkerContractType(contractType, tickCount);
+  const type = getMarkerContractType(contractType);
   const direction = getMarkerDirection(contractType);
   // Parsed once, the same way every other profit display parses it, so the
   // marker's text and its colour can never disagree.
   const profit = openPositionProfit(position);
   const profitAndLossText = formatProfitLossText(profit, position.currency, locale);
 
-  const entrySpotTime = position.entry_tick_time ?? position.date_start;
-  const entrySpotQuote = position.entry_spot ?? null;
+  const entrySpotTime = position.entry_spot_time ?? position.date_start;
+  const entrySpotQuote = parseSpot(position.entry_spot);
 
   const isProfit = isGainPosition(profit, position.profit_percentage);
-  const isRunning = !position.is_sold && !position.is_expired;
+  const isRunning = !isTerminalContractUpdate(position);
 
   const contractMarkerLeftPadding = isMobile ? 10 : 100;
   const isAccumulator = type === 'AccumulatorContract';
-  const isTickContract = type === 'TickContract';
 
   const markers: MarkerPoint[] = [];
 
@@ -146,9 +147,9 @@ export function calculateMarkerFromPosition(
     });
   }
 
-  const isContractClosed = !!position.is_sold || !!position.is_expired;
+  const isContractClosed = isTerminalContractUpdate(position);
   const exitSpotTime = position.exit_spot_time ?? null;
-  const exitSpotQuote = position.exit_spot ?? null;
+  const exitSpotQuote = parseSpot(position.exit_spot);
 
   if (!isAccumulator) {
     if (isContractClosed) {
@@ -204,17 +205,13 @@ export function calculateMarkerFromPosition(
 
       // contractMarker — the pill/direction-arrow rendered at date_start.
       if (entrySpotQuote !== null) {
-        // For tick contracts show a running tick counter (e.g. "3/5")
-        // tick_stream is an array that grows by one entry per elapsed tick
-        const tickPassed = position.tick_stream?.length ?? 0;
-        const tickCounterText = isTickContract ? `${tickPassed}/${tickCount}` : undefined;
-
+        // The New API does not return the legacy per-tick stream. Do not
+        // fabricate a counter from unrelated contract status updates.
         markers.push({
           epoch: position.date_start,
           quote: entrySpotQuote,
           type: 'contractMarker',
           direction,
-          ...(tickCounterText ? { text: tickCounterText, textType: 'counter' } : {}),
         });
       }
 
