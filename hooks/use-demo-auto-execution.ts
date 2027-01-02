@@ -427,7 +427,9 @@ export function useDemoAutoExecution(args: {
     for (const position of openPositions) {
       const isClosed = !!position.is_sold || !!position.is_expired || position.status !== 'open';
       if (!isClosed) continue;
-      const profit = Number(position.profit);
+      const profit = typeof position.profit === 'string' && position.profit.trim() !== ''
+        ? Number(position.profit)
+        : Number.NaN;
       if (Number.isFinite(profit)) {
         settleOperation(position.contract_id, profit, position.date_expiry, Number(position.buy_price) + profit);
       }
@@ -541,7 +543,7 @@ export function useDemoAutoExecution(args: {
       lastCandidateRef.current = '';
       lastAttemptAtRef.current = 0;
       pendingBuyRef.current = false;
-      if (!persistState(defaultPersistedState(todayKey))) {
+      if (!persistState({ lastAttemptAt: 0, lastCandidateKey: '', pendingBuy: false, successfulTradesToday: 0 })) {
         setStatus('BLOCKED');
         setMessage('Não foi possível atualizar a trava diária persistente. Compras bloqueadas.');
         return;
@@ -677,6 +679,9 @@ export function useDemoAutoExecution(args: {
         const recoveryStepForTrade = recoveryStepRef.current;
         const martingaleAtEntry = martingaleEnabledRef.current;
         let amount = baseAmount;
+        if (martingaleAtEntry && recoveryDebtBefore <= 0 && proposal.payout <= proposal.ask_price) {
+          throw new Error('O Martingale exige uma proposta com lucro potencial positivo para iniciar a série. Nenhuma compra foi enviada.');
+        }
         if (martingaleAtEntry && recoveryDebtBefore > 0) {
           const profitRatio = (proposal.payout - proposal.ask_price) / proposal.ask_price;
           const recoveryQuote = calculateMartingaleRecoveryStake({
