@@ -1,7 +1,8 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import type { DerivWS } from '@deriv/core';
+import { isContractClosed } from '../lib/open-contract-lifecycle.mjs';
 
 export interface OpenPosition {
   contract_id: number;
@@ -13,7 +14,6 @@ export interface OpenPosition {
   profit_percentage: number;
   longcode: string;
   underlying_symbol: string;
-  /** The proposal_open_contract schema allows null here. */
   barrier: string | null | undefined;
   currency: string;
   date_start: number;
@@ -23,99 +23,151 @@ export interface OpenPosition {
   is_sold: number;
   is_valid_to_sell: number;
   tick_count: number;
-  /** Live tick stream for a running tick contract — each entry is one elapsed tick. */
   tick_stream?: Array<{ epoch: number; tick: number; tick_display_value: string }>;
-  /** Entry spot price — used for chart marker positioning. */
-  entry_spot?: number;
-  /** Entry tick epoch (seconds) — may differ slightly from date_start. */
+  entry_spot?: number | string | null;
+  entry_spot_time?: number;
+  /** Legacy API field; retained only for old cached/chart data. */
   entry_tick_time?: number;
-  /** Current spot epoch — used as the live currentEpoch for chart markers. */
   current_spot_time?: number;
-  /** Exit spot price — populated on the final POC update when a contract closes. */
-  exit_spot?: number;
-  /** Exit spot epoch — populated on the final POC update when a contract closes. */
+  exit_spot?: number | string | null;
   exit_spot_time?: number;
 }
 
-// How long (ms) to keep a just-closed position in state so SmartCharts can
-// render the exit spot and P&L label markers before removing it.
+interface PortfolioResponse {
+  portfolio?: { contracts?: Array<{ contract_id?: number | string }> };
+}
+
 const CLOSED_POSITION_TTL_MS = 1500;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readContractId(value: unknown): number | null {
+  if (!isRecord(value)) return null;
+  const raw = value.contract_id;
+  const id = typeof raw === 'number' ? raw
+    : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/**
+ * Restores positions from the authenticated portfolio snapshot, watches each
+ * contract by ID, adds buys made after the snapshot, and releases each stream
+ * as soon as Deriv reports a terminal state.
+ */
 export function useOpenPositions(
   ws: DerivWS | null,
   isConnected: boolean,
   isAuthenticated: boolean
 ) {
   const [positions, setPositions] = useState<OpenPosition[]>([]);
-  // Track pending removal timers keyed by contract_id
-  const removalTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
-  // Track whether we have an active subscription so we can forget_all on cleanup
-  const isSubscribedRef = useRef(false);
-
-  const scheduleRemoval = useCallback((contractId: number) => {
-    // Cancel any existing timer for this contract first
-    const existing = removalTimers.current.get(contractId);
-    if (existing) clearTimeout(existing);
-
-    const timer = setTimeout(() => {
-      setPositions((prev) => prev.filter((p) => p.contract_id !== contractId));
-      removalTimers.current.delete(contractId);
-    }, CLOSED_POSITION_TTL_MS);
-
-    removalTimers.current.set(contractId, timer);
-  }, []);
+  const [settledRevision, setSettledRevision] = useState(0);
 
   useEffect(() => {
     if (!ws || !isConnected || !isAuthenticated) {
-      return () => { setPositions([]); };
+      setPositions([]);
+      return;
     }
 
-    // Capture ref value at effect time so the cleanup closure has a stable reference
-    const timers = removalTimers.current;
+    let disposed = false;
+    const pending = new Set<number>();
+    const closedBeforeReady = new Set<number>();
+    const closed = new Set<number>();
+    const subscriptions = new Map<number, () => Promise<void>>();
+    const timers = new Map<number, ReturnType<typeof setTimeout>>();
 
-    // Use global message listener — each open contract has its own subscription.id
-    // so we can't use ws.subscribe() for all of them; onMessage catches everything.
-    const unsubscribeListener = ws.onMessage((data) => {
-      if (data.msg_type !== 'proposal_open_contract') return;
-      const contract = data.proposal_open_contract as OpenPosition | undefined;
-      if (!contract) return;
+    const removeLater = (id: number) => {
+      const old = timers.get(id);
+      if (old) clearTimeout(old);
+      timers.set(id, setTimeout(() => {
+        setPositions(previous => previous.filter(position => position.contract_id !== id));
+        timers.delete(id);
+      }, CLOSED_POSITION_TTL_MS));
+    };
 
-      const isClosed =
-        !!contract.is_sold || !!contract.is_expired || contract.status !== 'open';
+    const watch = async (id: number): Promise<void> => {
+      if (disposed || subscriptions.has(id) || pending.has(id) || closed.has(id)) return;
+      pending.add(id);
+      try {
+        const stream = await ws.subscribe(
+          { proposal_open_contract: 1, contract_id: id },
+          message => {
+            if (disposed || message.msg_type !== 'proposal_open_contract') return;
+            const raw = message.proposal_open_contract;
+            if (!isRecord(raw) || readContractId(raw) !== id) return;
 
-      setPositions((prev) => {
-        const map = new Map(prev.map((p) => [p.contract_id, p]));
-        // Always upsert the latest data (including exit_spot/exit_spot_time on close)
-        map.set(contract.contract_id, contract);
-        return Array.from(map.values());
-      });
+            const contract = raw as unknown as OpenPosition;
+            setPositions(previous => {
+              const current = previous.find(position => position.contract_id === id);
+              return [
+                ...previous.filter(position => position.contract_id !== id),
+                { ...current, ...contract } as OpenPosition,
+              ];
+            });
 
-      if (isClosed) {
-        // Schedule removal after TTL so exit markers are briefly visible
-        scheduleRemoval(contract.contract_id);
+            if (isContractClosed(contract) && !closed.has(id)) {
+              closed.add(id);
+              setSettledRevision(revision => revision + 1);
+              removeLater(id);
+              const unsubscribe = subscriptions.get(id);
+              if (unsubscribe) {
+                subscriptions.delete(id);
+                void unsubscribe();
+              } else {
+                // subscribe() calls the first handler before it returns its
+                // unsubscribe function. Defer forget until that function exists.
+                closedBeforeReady.add(id);
+              }
+            }
+          }
+        );
+
+        pending.delete(id);
+        if (disposed || closedBeforeReady.delete(id)) {
+          await stream.unsubscribe();
+          return;
+        }
+        subscriptions.set(id, stream.unsubscribe);
+      } catch {
+        pending.delete(id);
+        // Reconciliation is retried on the next authenticated reconnect.
       }
+    };
+
+    // Register first so a buy racing the portfolio snapshot is still watched.
+    const stopBuyListener = ws.onMessage(message => {
+      if (message.msg_type !== 'buy') return;
+      const id = readContractId(message.buy);
+      if (id !== null) void watch(id);
     });
 
-    // Kick off subscription — server sends one message per open contract,
-    // each with its own subscription.id for live updates.
-    ws.send({ proposal_open_contract: 1, subscribe: 1 })
-      .then(() => { isSubscribedRef.current = true; })
-      .catch(() => {});
+    // One initial snapshot per connection. Live updates use contract streams,
+    // not repeated portfolio polling.
+    ws.send<PortfolioResponse>({ portfolio: 1 }).then(response => {
+      if (disposed) return;
+      for (const item of response.portfolio?.contracts ?? []) {
+        const id = readContractId(item);
+        if (id !== null) void watch(id);
+      }
+    }).catch(() => {
+      // Do not fabricate a closed state if portfolio is temporarily unavailable.
+    });
 
     return () => {
-      unsubscribeListener();
-      // Clear all pending removal timers on cleanup
-      timers.forEach((t) => clearTimeout(t));
+      disposed = true;
+      stopBuyListener();
+      timers.forEach(clearTimeout);
       timers.clear();
+      // Forget only subscriptions owned here; never cancel other components'
+      // streams with connection-wide forget_all.
+      subscriptions.forEach(unsubscribe => { void unsubscribe(); });
+      subscriptions.clear();
+      pending.clear();
+      closedBeforeReady.clear();
       setPositions([]);
-      // Cancel all open-contract streams on the server so the next mount
-      // can re-subscribe without hitting AlreadySubscribed.
-      if (isSubscribedRef.current && ws.isConnected) {
-        ws.send({ forget_all: 'proposal_open_contract' }).catch(() => {});
-      }
-      isSubscribedRef.current = false;
     };
-  }, [ws, isConnected, isAuthenticated, scheduleRemoval]);
+  }, [ws, isConnected, isAuthenticated]);
 
-  return { positions };
+  return { positions, settledRevision };
 }
