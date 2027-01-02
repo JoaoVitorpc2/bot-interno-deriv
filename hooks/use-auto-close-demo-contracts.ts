@@ -6,6 +6,7 @@ import type { DerivAccount, DerivWS } from '@deriv/core';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import {
   buildMarketSellRequest,
+  canContinueDemoEntriesWithOpenContracts,
   isContractSellable,
   isTerminalContractUpdate,
   parseContractMoney,
@@ -90,6 +91,7 @@ export function useAutoCloseDemoContracts(args: {
   });
   const startedRef = useRef<{ ws: DerivWS; accountId: string } | null>(null);
   const waitingForSellableRef = useRef(new Set<number>());
+  const confirmedNotSellableRef = useRef(new Set<number>());
   const completedRef = useRef(new Set<number>());
   const attemptedSaleRef = useRef(new Set<number>());
   const inFlightSaleRef = useRef(new Set<number>());
@@ -125,6 +127,7 @@ export function useAutoCloseDemoContracts(args: {
 
     let active = true;
     waitingForSellableRef.current.clear();
+    confirmedNotSellableRef.current.clear();
     completedRef.current.clear();
     attemptedSaleRef.current.clear();
     inFlightSaleRef.current.clear();
@@ -194,10 +197,12 @@ export function useAutoCloseDemoContracts(args: {
 
             if (!isContractSellable(contract)) {
               waitingForSellableRef.current.add(contractId);
+              confirmedNotSellableRef.current.add(contractId);
               remainingContractIds.push(contractId);
               continue;
             }
 
+            confirmedNotSellableRef.current.delete(contractId);
             saleRequestSent = true;
             attemptedSaleRef.current.add(contractId);
             const sellReply = await ws.send<SellReply>(buildMarketSellRequest(contractId));
@@ -237,17 +242,23 @@ export function useAutoCloseDemoContracts(args: {
         if (!active) return;
         const uniqueRemaining = Array.from(new Set(remainingContractIds));
         const status: AutoCloseStatus = uniqueRemaining.length > 0 ? 'PARTIAL' : 'DONE';
+        const canContinue = canContinueDemoEntriesWithOpenContracts(
+          uniqueRemaining,
+          Array.from(confirmedNotSellableRef.current)
+        );
         setState({
           status,
           message: uniqueRemaining.length > 0
-            ? `Foram encerrados ${closedCount} contrato(s). ${uniqueRemaining.length} ainda permanecem abertos ou não puderam ser vendidos pela Deriv; novas entradas continuam bloqueadas.`
+            ? canContinue
+              ? `Foram encerrados ${closedCount} contrato(s). ${uniqueRemaining.length} posição(ões) continuam abertas, mas a Deriv confirmou que ainda não permitem venda antecipada. O executor DEMO está liberado e continuará monitorando essas posições.`
+              : `Foram encerrados ${closedCount} contrato(s). ${uniqueRemaining.length} posição(ões) não puderam ser verificadas ou tiveram venda sem confirmação; novas entradas continuam bloqueadas.`
             : contractIds.length > 0
               ? `Liquidação inicial concluída: ${closedCount} contrato(s) encerrado(s) na conta DEMO.`
               : 'Portfólio DEMO conferido: não havia contratos abertos. Executor liberado.',
           closedCount,
           remainingContractIds: uniqueRemaining,
           settlements,
-          entryGateOpen: uniqueRemaining.length === 0,
+          entryGateOpen: uniqueRemaining.length === 0 || canContinue,
         });
       } catch (error) {
         if (!active) return;
@@ -293,9 +304,30 @@ export function useAutoCloseDemoContracts(args: {
         completedRef.current.has(contractId)
       ) continue;
 
+      if (!isTerminalContractUpdate(position) && !isContractSellable(position)) {
+        if (!confirmedNotSellableRef.current.has(contractId)) {
+          confirmedNotSellableRef.current.add(contractId);
+          setState((current) => {
+            const canContinue = canContinueDemoEntriesWithOpenContracts(
+              current.remainingContractIds,
+              Array.from(confirmedNotSellableRef.current)
+            );
+            return {
+              ...current,
+              entryGateOpen: canContinue,
+              message: canContinue
+                ? 'A Deriv confirmou que as posições restantes não permitem venda antecipada. Executor DEMO liberado e monitorando.'
+                : current.message,
+            };
+          });
+        }
+        continue;
+      }
+
       if (isTerminalContractUpdate(position)) {
         completedRef.current.add(contractId);
         waitingForSellableRef.current.delete(contractId);
+        confirmedNotSellableRef.current.delete(contractId);
         const profit = parseContractMoney(position.profit);
         const sellPrice = parseContractMoney(position.sell_price);
         setState((current) => {
@@ -311,16 +343,22 @@ export function useAutoCloseDemoContracts(args: {
               }]
             : current.settlements;
           const allClosed = remainingContractIds.length === 0;
+          const canContinue = canContinueDemoEntriesWithOpenContracts(
+            remainingContractIds,
+            Array.from(confirmedNotSellableRef.current)
+          );
           return {
             ...current,
             status: allClosed ? 'DONE' : 'PARTIAL',
             message: allClosed
               ? 'Todos os contratos da conferência inicial foram encerrados ou liquidados pela Deriv. Executor liberado.'
-              : current.message,
+              : canContinue
+                ? 'As posições restantes continuam abertas, mas não estão vendáveis neste momento. Executor DEMO liberado e monitorando.'
+                : current.message,
             closedCount: current.closedCount + 1,
             remainingContractIds,
             settlements: nextSettlements,
-            entryGateOpen: allClosed,
+            entryGateOpen: allClosed || canContinue,
           };
         });
         continue;
@@ -332,19 +370,30 @@ export function useAutoCloseDemoContracts(args: {
         inFlightSaleRef.current.has(contractId)
       ) continue;
 
+      confirmedNotSellableRef.current.delete(contractId);
       inFlightSaleRef.current.add(contractId);
       attemptedSaleRef.current.add(contractId);
+      setState((current) => ({
+        ...current,
+        entryGateOpen: false,
+        message: 'A Deriv liberou a venda antecipada de uma posição. Aguardando confirmação antes de liberar novas entradas.',
+      }));
       void ws.send<SellReply>(buildMarketSellRequest(contractId))
         .then((reply) => {
           const sale = reply.sell;
           if (!sale || Number(sale.contract_id) !== contractId) return;
           completedRef.current.add(contractId);
           waitingForSellableRef.current.delete(contractId);
+          confirmedNotSellableRef.current.delete(contractId);
           const soldFor = parseContractMoney(sale.sold_for);
           const buyPrice = parseContractMoney(position.buy_price);
           setState((current) => {
             const remainingContractIds = current.remainingContractIds.filter((id) => id !== contractId);
             const allClosed = remainingContractIds.length === 0;
+            const canContinue = canContinueDemoEntriesWithOpenContracts(
+              remainingContractIds,
+              Array.from(confirmedNotSellableRef.current)
+            );
             const nextSettlements = soldFor !== null && buyPrice !== null
               ? [...current.settlements, {
                   contractId,
@@ -358,17 +407,24 @@ export function useAutoCloseDemoContracts(args: {
               status: allClosed ? 'DONE' : 'PARTIAL',
               message: allClosed
                 ? 'Todos os contratos da conferência inicial foram encerrados. Executor liberado.'
-                : current.message,
+                : canContinue
+                  ? 'As posições restantes não permitem venda antecipada neste momento. Executor DEMO liberado e monitorando.'
+                  : current.message,
               closedCount: current.closedCount + 1,
               remainingContractIds,
               settlements: nextSettlements,
-              entryGateOpen: allClosed,
+              entryGateOpen: allClosed || canContinue,
             };
           });
         })
         .catch(() => {
-          // Keep this contract blocked. The API may have received the sell even
-          // if its acknowledgement was lost, so never send a blind duplicate.
+          // Keep the gate closed. The API may have received the sale even if
+          // its acknowledgement was lost; never send a blind duplicate.
+          setState((current) => ({
+            ...current,
+            entryGateOpen: false,
+            message: 'Uma venda foi solicitada, mas a confirmação não chegou. Aguardando reconciliação antes de novas entradas.',
+          }));
         })
         .finally(() => {
           inFlightSaleRef.current.delete(contractId);
