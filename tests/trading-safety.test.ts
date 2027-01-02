@@ -7,7 +7,7 @@ import {
   isDemoAccountType,
 } from '../packages/core/src/utils/trading-payloads';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '../lib/ai/martingale';
-import { advanceContractTickCount, buildMarketSellRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, hasOneTickElapsedAfterEntry, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, normalizeOpenContractIds, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '../lib/ai/contract-lifecycle';
+import { advanceContractTickCount, buildContractUpdateHistoryRequest, buildMarketSellRequest, buildPortfolioRequest, canContinueDemoEntriesWithOpenContracts, findClosedContractResult, hasOneTickElapsedAfterEntry, isContractExplicitlyNotSellable, isContractSellable, isTerminalContractUpdate, nextProfitTableOffset, normalizeAccountTransactionContractId, normalizeOpenContractIds, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '../lib/ai/contract-lifecycle';
 import {
   SCANNER_STREAM_WINDOW_SIZE,
   SCANNER_STREAM_ROTATION_MS,
@@ -105,6 +105,36 @@ test('DEMO executor continues only when remaining positions are confirmed non-se
     canContinueDemoEntriesWithOpenContracts([0], [0]),
     false
   );
+});
+
+test('portfolio, contract update history and transaction helpers follow the New API schemas', () => {
+  assert.deepEqual(buildPortfolioRequest(), { portfolio: 1 });
+  assert.deepEqual(buildContractUpdateHistoryRequest(25913094219), {
+    contract_update_history: 1,
+    contract_id: 25913094219,
+    limit: 999,
+  });
+  assert.deepEqual(buildContractUpdateHistoryRequest(25913094219, 500), {
+    contract_update_history: 1,
+    contract_id: 25913094219,
+    limit: 500,
+  });
+  assert.throws(() => buildContractUpdateHistoryRequest(0), /positive contract_id/);
+  assert.throws(() => buildContractUpdateHistoryRequest(25913094219, 1000), /between 1 and 999/);
+  assert.equal(normalizeAccountTransactionContractId({
+    action: 'buy',
+    contract_id: 25913094219,
+    transaction_id: 1001,
+    transaction_time: 1_800_000_000,
+  }), 25913094219);
+  assert.equal(normalizeAccountTransactionContractId({
+    action: 'sell',
+    contract_id: '25913094219',
+  }), 25913094219);
+  assert.equal(normalizeAccountTransactionContractId({
+    action: 'deposit',
+    contract_id: null,
+  }), null);
 });
 
 test('portfolio IDs are normalized and deduplicated before per-contract subscriptions', () => {

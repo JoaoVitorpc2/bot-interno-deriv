@@ -32,6 +32,14 @@ class FakeWebSocket {
         proposal_open_contract: { contract_id: contractId, status: 'open', is_sold: 0, is_expired: 0 },
         subscription: { id: subscriptionId },
       }));
+    } else if (request.transaction === 1) {
+      const subscriptionId = `transaction-${++this.nextSubscription}`;
+      queueMicrotask(() => this.push({
+        msg_type: 'transaction',
+        req_id: reqId,
+        transaction: { action: 'buy', contract_id: 910001, transaction_id: 1001, transaction_time: 1_800_000_001 },
+        subscription: { id: subscriptionId },
+      }));
     } else if (typeof request.forget === 'string') {
       queueMicrotask(() => this.push({ msg_type: 'forget', req_id: reqId, forget: request.forget }));
     }
@@ -122,6 +130,55 @@ test('DerivWS completes five sequential contract subscriptions and forgets each 
       contractSubscriptions.map((message) => message.contract_id),
       completed,
       'every subscription must carry the exact contract_id from the account portfolio'
+    );
+  } finally {
+    client.disconnect();
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWebSocket;
+  }
+});
+
+test('transaction subscription streams account buys and sells with contract_id', async () => {
+  const originalWebSocket = globalThis.WebSocket;
+  (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+    FakeWebSocket as unknown as typeof WebSocket;
+
+  const client = new DerivWS('wss://mock.deriv.invalid/websockets/v3');
+  try {
+    await client.connect();
+    const fakeSocket = (client as unknown as { ws: FakeWebSocket }).ws;
+    const updates: Array<Record<string, unknown>> = [];
+    const subscription = await client.subscribe(
+      { transaction: 1 },
+      (data) => updates.push(data)
+    );
+
+    assert.ok(subscription.subscriptionId);
+    assert.equal(updates[0].msg_type, 'transaction');
+    assert.equal(
+      (updates[0].transaction as Record<string, unknown>).action,
+      'buy'
+    );
+
+    fakeSocket.push({
+      msg_type: 'transaction',
+      transaction: {
+        action: 'sell',
+        contract_id: 910001,
+        transaction_id: 1002,
+        transaction_time: 1_800_000_005,
+      },
+      subscription: { id: subscription.subscriptionId },
+    });
+
+    assert.equal(updates.length, 2);
+    const sell = updates[1].transaction as Record<string, unknown>;
+    assert.equal(sell.action, 'sell');
+    assert.equal(sell.contract_id, 910001);
+
+    await subscription.unsubscribe();
+    assert.equal(
+      fakeSocket.sent.filter((message) => message.forget === subscription.subscriptionId).length,
+      1
     );
   } finally {
     client.disconnect();

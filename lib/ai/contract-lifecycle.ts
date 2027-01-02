@@ -48,6 +48,52 @@ export function normalizeOpenContractIds(values: unknown[]): number[] {
   }).filter((id): id is number => id !== null)));
 }
 
+export interface ContractUpdateHistoryEntry {
+  display_name?: string;
+  order_amount?: string;
+  order_date?: number;
+  order_type?: string;
+  value?: string | null;
+}
+
+export interface AccountTransactionUpdate {
+  action?: 'buy' | 'sell' | 'deposit' | 'withdrawal' | string;
+  amount?: number;
+  balance?: number;
+  contract_id?: number | string | null;
+  currency?: string;
+  date_expiry?: number;
+  purchase_time?: number;
+  transaction_id?: number;
+  transaction_time?: number;
+  underlying_symbol?: string;
+}
+
+export function buildContractUpdateHistoryRequest(
+  contractId: number,
+  limit = 999
+): { contract_update_history: 1; contract_id: number; limit: number } {
+  if (!Number.isSafeInteger(contractId) || contractId <= 0) {
+    throw new Error('A positive contract_id is required for contract_update_history.');
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > 999) {
+    throw new Error('contract_update_history limit must be between 1 and 999.');
+  }
+  return { contract_update_history: 1, contract_id: contractId, limit };
+}
+
+export function buildPortfolioRequest(): { portfolio: 1 } {
+  return { portfolio: 1 };
+}
+
+export function normalizeAccountTransactionContractId(
+  transaction: AccountTransactionUpdate
+): number | null {
+  const value = transaction.contract_id;
+  const id = typeof value === 'number' || typeof value === 'string' ? Number(value) : Number.NaN;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 export interface ClosedContractSummary {
   contract_id?: number | string | null;
   buy_price?: number | string | null;

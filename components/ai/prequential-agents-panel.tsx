@@ -476,22 +476,33 @@ export function PrequentialAgentsPanel({
                 {contractMonitoring.status === 'HEALTHY' ? 'Ao vivo' : contractMonitoring.status === 'DEGRADED' ? 'Com falhas' : contractMonitoring.status === 'STARTING' ? 'Conectando' : 'Desconectado'}
               </Badge>
             </div>
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
               <div className="rounded-lg bg-muted/40 p-2.5">
                 <p className="text-[10px] text-muted-foreground">Contratos abertos</p>
                 <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.openContractCount}</p>
               </div>
               <div className="rounded-lg bg-muted/40 p-2.5">
-                <p className="text-[10px] text-muted-foreground">IDs com assinatura</p>
+                <p className="text-[10px] text-muted-foreground">Assinaturas por contract_id</p>
                 <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.activeSubscriptions}</p>
               </div>
               <div className="rounded-lg bg-muted/40 p-2.5">
-                <p className="text-[10px] text-muted-foreground">Aguardando / falhas</p>
+                <p className="text-[10px] text-muted-foreground">Pendentes / falhas</p>
                 <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.pendingSubscriptions} / {contractMonitoring.failedSubscriptions}</p>
               </div>
               <div className="rounded-lg bg-muted/40 p-2.5">
-                <p className="text-[10px] text-muted-foreground">Último update</p>
+                <p className="text-[10px] text-muted-foreground">Fluxo de transações</p>
+                <p className="mt-1 text-sm font-semibold">{contractMonitoring.transactionStreamReady ? 'Conectado' : 'Indisponível'}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.transactionEvents} eventos recebidos</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Histórico de atualizações</p>
+                <p className="mt-1 text-lg font-bold tabular-nums">{contractMonitoring.contractUpdateHistoryLoaded}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.contractUpdateHistoryPending} pendentes · {contractMonitoring.contractUpdateHistoryFailed} falhas</p>
+              </div>
+              <div className="rounded-lg bg-muted/40 p-2.5">
+                <p className="text-[10px] text-muted-foreground">Último update / transação</p>
                 <p className="mt-1 text-sm font-semibold tabular-nums">{contractMonitoring.lastUpdateAt ? new Date(contractMonitoring.lastUpdateAt).toLocaleTimeString('pt-BR') : '—'}</p>
+                <p className="text-[10px] text-muted-foreground">{contractMonitoring.lastTransactionAt ? new Date(contractMonitoring.lastTransactionAt).toLocaleTimeString('pt-BR') : 'Sem evento'}</p>
               </div>
             </div>
             {contractMonitoring.lastError && (
