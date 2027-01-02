@@ -113,6 +113,21 @@ export function buildMarketSellRequest(contractId: number): { sell: number; pric
   return { sell: contractId, price: 0 };
 }
 
+/**
+ * The DEMO executor may continue while the startup sweep has only contracts
+ * that Deriv explicitly confirmed open but not currently sellable. Any
+ * unverified/ambiguous position keeps the entry gate closed.
+ */
+export function canContinueDemoEntriesWithOpenContracts(
+  remainingContractIds: number[],
+  confirmedNotSellableIds: number[]
+): boolean {
+  const confirmed = new Set(confirmedNotSellableIds);
+  return remainingContractIds.every((contractId) =>
+    Number.isSafeInteger(contractId) && contractId > 0 && confirmed.has(contractId)
+  );
+}
+
 /** Parse Deriv monetary fields at the API boundary without treating blanks as 0. */
 export function parseContractMoney(value: unknown): number | null {
   if (typeof value === 'number') {
