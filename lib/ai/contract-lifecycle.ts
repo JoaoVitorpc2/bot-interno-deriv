@@ -3,6 +3,8 @@ export interface ContractLifecycleUpdate {
   is_sold?: number | string | boolean | null;
   is_expired?: number | string | boolean | null;
   is_valid_to_sell?: number | string | boolean | null;
+  entry_spot_time?: number | string | null;
+  current_spot_time?: number | string | null;
   status?: string | null;
   profit?: string | number | null;
   sell_price?: string | number | null;
@@ -103,6 +105,30 @@ export function isTerminalContractUpdate(
  */
 export function isContractSellable(update: ContractLifecycleUpdate): boolean {
   return !isTerminalContractUpdate(update) && isSetFlag(update.is_valid_to_sell);
+}
+
+/**
+ * True after Deriv reports a current spot timestamp later than the contract's
+ * entry spot timestamp. This confirms at least one post-entry market tick.
+ */
+export function hasOneTickElapsedAfterEntry(update: ContractLifecycleUpdate): boolean {
+  const entryTime = parseContractEpoch(update.entry_spot_time);
+  const currentTime = parseContractEpoch(update.current_spot_time);
+  return entryTime !== null && currentTime !== null && currentTime > entryTime;
+}
+
+function parseContractEpoch(value: unknown): number | null {
+  const parsed = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value)
+      : Number.NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** Only request an automatic early sale after a post-entry tick and API sellability confirmation. */
+export function shouldSellAfterOneTick(update: ContractLifecycleUpdate): boolean {
+  return isContractSellable(update) && hasOneTickElapsedAfterEntry(update);
 }
 
 /**
