@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import type { DerivWS } from '@deriv/core';
+import { isTerminalContractUpdate } from '@/lib/ai/contract-lifecycle';
 
 export interface OpenPosition {
   contract_id: number;
@@ -18,7 +19,7 @@ export interface OpenPosition {
   currency: string;
   date_start: number;
   date_expiry: number;
-  status: string;
+  status: string | null;
   is_expired: number;
   is_sold: number;
   is_valid_to_sell: number;
@@ -44,6 +45,10 @@ export interface OpenPosition {
 // render the exit spot and P&L label markers before removing it.
 const CLOSED_POSITION_TTL_MS = 1500;
 
+interface OpenContractSubscriptionReply {
+  subscription?: { id?: string };
+}
+
 export function useOpenPositions(
   ws: DerivWS | null,
   isConnected: boolean,
@@ -52,9 +57,6 @@ export function useOpenPositions(
   const [positions, setPositions] = useState<OpenPosition[]>([]);
   // Track pending removal timers keyed by contract_id
   const removalTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
-  // Track whether we have an active subscription so we can forget_all on cleanup
-  const isSubscribedRef = useRef(false);
-
   const scheduleRemoval = useCallback((contractId: number) => {
     // Cancel any existing timer for this contract first
     const existing = removalTimers.current.get(contractId);
@@ -73,8 +75,10 @@ export function useOpenPositions(
       return () => { setPositions([]); };
     }
 
-    // Capture ref value at effect time so the cleanup closure has a stable reference
+    // Own only this hook's subscription. Other components share the same socket.
     const timers = removalTimers.current;
+    let active = true;
+    let subscriptionId: string | null = null;
 
     // Use global message listener — each open contract has its own subscription.id
     // so we can't use ws.subscribe() for all of them; onMessage catches everything.
@@ -83,8 +87,7 @@ export function useOpenPositions(
       const contract = data.proposal_open_contract as OpenPosition | undefined;
       if (!contract) return;
 
-      const isClosed =
-        !!contract.is_sold || !!contract.is_expired || contract.status !== 'open';
+      const isClosed = isTerminalContractUpdate(contract);
 
       setPositions((prev) => {
         const map = new Map(prev.map((p) => [p.contract_id, p]));
@@ -99,24 +102,34 @@ export function useOpenPositions(
       }
     });
 
-    // Kick off subscription — server sends one message per open contract,
-    // each with its own subscription.id for live updates.
-    ws.send({ proposal_open_contract: 1, subscribe: 1 })
-      .then(() => { isSubscribedRef.current = true; })
+    // Subscribe to the account's open contracts once. Remember the exact ID
+    // returned by Deriv so cleanup cannot cancel another component's streams.
+    void ws.send<OpenContractSubscriptionReply>({ proposal_open_contract: 1, subscribe: 1 })
+      .then((reply) => {
+        const nextSubscriptionId = reply.subscription?.id;
+        if (!nextSubscriptionId) return;
+        if (!active) {
+          if (ws.isConnected) void ws.send({ forget: nextSubscriptionId }).catch(() => {});
+          return;
+        }
+        subscriptionId = nextSubscriptionId;
+      })
       .catch(() => {});
 
     return () => {
+      active = false;
       unsubscribeListener();
       // Clear all pending removal timers on cleanup
       timers.forEach((t) => clearTimeout(t));
       timers.clear();
       setPositions([]);
-      // Cancel all open-contract streams on the server so the next mount
-      // can re-subscribe without hitting AlreadySubscribed.
-      if (isSubscribedRef.current && ws.isConnected) {
-        ws.send({ forget_all: 'proposal_open_contract' }).catch(() => {});
+      // Forget only this hook's stream; forget_all would also cancel the bot's
+      // dedicated per-contract settlement subscriptions on the shared socket.
+      const currentSubscriptionId = subscriptionId;
+      subscriptionId = null;
+      if (currentSubscriptionId && ws.isConnected) {
+        void ws.send({ forget: currentSubscriptionId }).catch(() => {});
       }
-      isSubscribedRef.current = false;
     };
   }, [ws, isConnected, isAuthenticated, scheduleRemoval]);
 
