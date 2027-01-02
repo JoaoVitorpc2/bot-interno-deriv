@@ -726,12 +726,13 @@ export function PrequentialAgentsPanel({
                     type="button"
                     size="sm"
                     variant={autoExecution.martingaleEnabled ? 'destructive' : 'default'}
-                    disabled={!isDemoAccountType(activeAccount?.account_type) || botOpenOperations.length > 0}
+                    disabled={!isDemoAccountType(activeAccount?.account_type) || (!autoExecution.martingaleEnabled && botOpenOperations.length > 0)}
                     onClick={() => autoExecution.setMartingaleEnabled(!autoExecution.martingaleEnabled)}
                   >
                     {autoExecution.martingaleEnabled ? 'Pausar Martingale' : 'Ativar Martingale DEMO'}
                   </Button>
                 </div>
+                <p className="mt-2 text-[11px] leading-5 text-muted-foreground">{autoExecution.message}</p>
                 <div className="mt-3 grid grid-cols-2 gap-2">
                   <div className="rounded-xl bg-muted/50 p-3">
                     <p className="text-[11px] text-muted-foreground">Valor pendente de recuperação</p>
