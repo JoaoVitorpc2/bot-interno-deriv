@@ -9,7 +9,7 @@ import { isDurationOfferError, resolveContractDuration } from '@/lib/ai/contract
 import type { ContractsForResponse } from '@deriv/core';
 import type { OpenPosition } from '@/hooks/use-open-positions';
 import { calculateMartingaleRecoveryStake, MARTINGALE_MAX_RECOVERY_STEPS } from '@/lib/ai/martingale';
-import { findClosedContractResult, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE } from '@/lib/ai/contract-lifecycle';
+import { buildMarketSellRequest, findClosedContractResult, isTerminalContractUpdate, nextProfitTableOffset, parseContractMoney, PROFIT_TABLE_PAGE_SIZE, shouldSellAfterOneTick } from '@/lib/ai/contract-lifecycle';
 import { sendAccountHistoryRequest } from '@/lib/ai/profit-table-budget';
 import type { ContractLifecycleUpdate } from '@/lib/ai/contract-lifecycle';
 
@@ -27,6 +27,13 @@ interface BuyReply {
     contract_id: number;
     buy_price: number;
     purchase_time: number;
+  };
+}
+
+interface SellAfterTickReply {
+  sell?: {
+    contract_id: number | string;
+    sold_for: number | string;
   };
 }
 
@@ -56,6 +63,8 @@ export interface BotOperation {
   martingaleStep: number;
   recoveryDebtBefore: number;
   targetProfit: number;
+  /** Prevents duplicate automatic sell requests across rerenders and reloads. */
+  autoSellAfterOneTickRequested?: boolean;
 }
 
 interface PersistedExecutionState {
@@ -182,7 +191,9 @@ function readPersistedState(key: string): PersistedExecutionState | null {
           typeof operation.martingaleEnabledAtEntry === 'boolean' &&
           Number.isInteger(operation.martingaleStep) &&
           Number.isFinite(operation.recoveryDebtBefore) &&
-          Number.isFinite(operation.targetProfit)
+          Number.isFinite(operation.targetProfit) &&
+          (operation.autoSellAfterOneTickRequested === undefined ||
+            typeof operation.autoSellAfterOneTickRequested === 'boolean')
         ).slice(0, 250) as BotOperation[]
       : [];
 
@@ -558,6 +569,7 @@ export function useDemoAutoExecution(args: {
     const settled = new Set<number>();
     const fallbackAttempts = new Map<number, number>();
     const fallbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    const sellRequestsInFlight = new Set<number>();
 
     const forgetSubscription = (contractId: number) => {
       const unsubscribe = subscriptions.get(contractId);
@@ -659,6 +671,76 @@ export function useDemoAutoExecution(args: {
         if (fallbackTimer) clearTimeout(fallbackTimer);
         fallbackTimers.delete(contractId);
         return;
+      }
+
+      // One-tick exit policy: the POC subscription delivers spot updates as
+      // ticks arrive. Once current_spot_time moves beyond entry_spot_time,
+      // request a market sale exactly once, but only if Deriv says the
+      // contract is currently sellable.
+      const operation = operationsRef.current.find((item) =>
+        item.contractId === contractId && item.status === 'OPEN'
+      );
+      if (
+        operation &&
+        operation.autoSellAfterOneTickRequested !== true &&
+        !sellRequestsInFlight.has(contractId) &&
+        shouldSellAfterOneTick(update)
+      ) {
+        const nextOperations = operationsRef.current.map((item) =>
+          item.contractId === contractId
+            ? { ...item, autoSellAfterOneTickRequested: true }
+            : item
+        );
+        operationsRef.current = nextOperations;
+        setOperations(nextOperations);
+        if (!persistState({ operations: nextOperations })) {
+          enabledRef.current = false;
+          setEnabledState(false);
+          setStatus('BLOCKED');
+          setMessage(`O contrato ${contractId} passou de um tick, mas não foi possível gravar a trava de venda única. Executor bloqueado para evitar ordens duplicadas.`);
+          return;
+        }
+
+        sellRequestsInFlight.add(contractId);
+        setMessage(`Contrato DEMO ${contractId}: um tick após a entrada foi confirmado. Solicitando encerramento a mercado.`);
+        void ws.send<SellAfterTickReply>(buildMarketSellRequest(contractId))
+          .then((reply) => {
+            if (!active || settled.has(contractId)) return;
+            const sale = reply.sell;
+            if (!sale || Number(sale.contract_id) !== contractId) {
+              setMessage(`A Deriv não confirmou a venda do contrato ${contractId}. O bot continuará verificando a liquidação sem repetir a ordem automaticamente.`);
+              scheduleProfitTableRetry(contractId, 1_000);
+              return;
+            }
+
+            const soldFor = parseContractMoney(sale.sold_for);
+            if (soldFor !== null) {
+              settled.add(contractId);
+              settleOperation(
+                contractId,
+                Number((soldFor - operation.stake).toFixed(8)),
+                Math.floor(Date.now() / 1000),
+                soldFor
+              );
+              forgetSubscription(contractId);
+              const fallbackTimer = fallbackTimers.get(contractId);
+              if (fallbackTimer) clearTimeout(fallbackTimer);
+              fallbackTimers.delete(contractId);
+              setMessage(`Contrato DEMO ${contractId} encerrado pela Deriv após o primeiro tick. Resultado registrado.`);
+            } else {
+              setMessage(`A Deriv aceitou o encerramento do contrato ${contractId}, mas não retornou o preço final. Aguardando reconciliação do histórico.`);
+              scheduleProfitTableRetry(contractId, 1_000);
+            }
+          })
+          .catch(() => {
+            // The request may have reached Deriv even if its acknowledgement
+            // was lost. Keep the persisted one-shot marker and reconcile only.
+            setMessage(`A venda do contrato ${contractId} foi solicitada, mas a confirmação não chegou. Aguardando o fluxo/histórico; a ordem não será repetida cegamente.`);
+            scheduleProfitTableRetry(contractId, 1_000);
+          })
+          .finally(() => {
+            sellRequestsInFlight.delete(contractId);
+          });
       }
 
       // Always reconcile against closed history as a safety net. Some valid
