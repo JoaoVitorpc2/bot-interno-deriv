@@ -22,6 +22,9 @@ export interface OpenPosition {
   is_expired: number;
   is_sold: number;
   is_valid_to_sell: number;
+  /** Exact early-sale price/time when supplied by proposal_open_contract. */
+  sell_price?: string | null;
+  sell_time?: number | null;
   tick_count: number;
   /** Live tick stream for a running tick contract — each entry is one elapsed tick. */
   tick_stream?: Array<{ epoch: number; tick: number; tick_display_value: string }>;
